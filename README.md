@@ -74,6 +74,8 @@ xxgkami-ai/
 - OAuth 注册令牌 HMAC 验签 + 一次性 nonce 消费（防匿名绕过邮箱验证建号）
 - CSV/Excel 导出公式注入中和（机器码/IP 等客户端可控列）
 - TOTP 密文独立加密密钥（可选 TOTP_ENCRYPTION_KEY，v2 前缀标识）
+- CORS 允许方法含 PATCH（卡密暂停/启用依赖 PATCH，缺失时同源请求也会被拒 403）
+- 备份目录路径校验（仅允许 user.home / /var/backups / 应用工作目录下，防路径遍历）
 
 ## 快速开始
 
@@ -106,6 +108,7 @@ cp .env.example .env
 | `TOTP_ENCRYPTION_KEY` | 否 | TOTP 密钥加密密钥。配置后与 JWT_SECRET 解耦，轮换 JWT 密钥不影响已配置的 TOTP |
 | `OAUTH_REGISTER_TOKEN_SECRET` | 否 | OAuth 注册令牌验签密钥（与聚合登录网关共享）。**未配置时 /auth/register-bind 全部拒绝** |
 | `PAYMENT_CALLBACK_IP_WHITELIST` | 否 | 支付回调 IP 白名单（逗号分隔网关出口 IP）。配置后回调先验 IP 再验签 |
+| `BACKUP_DIR` | 否 | 数据库备份文件存放目录，默认 `./backups`（相对应用工作目录）。**以非 root 用户运行（如宝塔 www）时必须显式指向该用户可写的目录**，否则备份接口 500 |
 
 ### 方式一：Docker 部署（推荐）
 
@@ -287,8 +290,8 @@ Docker 部署时自动配置了健康检查，无需手动干预。
 | 方法 | 路径 | 说明 | 认证 |
 |------|------|------|------|
 | GET | `/maintenance/status` | 维护状态 | 否 |
-| POST | `/maintenance/update` | 更新维护设置 | ADMIN |
-| POST | `/backup/create` | 创建备份 | ADMIN |
+| PUT | `/maintenance` | 更新维护设置 | ADMIN |
+| POST | `/backup/create` | 创建备份（mysqldump，含 --no-tablespaces，10 分钟超时） | ADMIN |
 
 ### 支付 `/payment`
 
