@@ -11,6 +11,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.xxg.backend.backend.dto.LoginRequest;
 import org.xxg.backend.backend.dto.LoginResponse;
 import org.xxg.backend.backend.dto.RegisterRequest;
+import org.xxg.backend.backend.dto.TokenRefreshRequest;
 import org.xxg.backend.backend.entity.Admin;
 import org.xxg.backend.backend.entity.User;
 import org.xxg.backend.backend.entity.VerificationCode;
@@ -448,5 +449,97 @@ class AuthServiceTest {
     @DisplayName("生成绑定令牌 - 无归属用户时抛出异常（禁止生成孤儿令牌）")
     void getBindToken_NullUserId_ThrowsException() {
         assertThrows(BusinessException.class, () -> authService.getBindToken(null));
+    }
+
+    // === Refresh token 复用检测 ===
+
+    /**
+     * 与 AuthService.hashToken 一致的哈希（SHA-256 + Base64）。
+     * 测试数据必须用同一算法构造，否则复用检测的三态比对永远落入 INVALID。
+     */
+    private static String hashTokenLikeService(String input) {
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(input.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.Base64.getEncoder().encodeToString(hash);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private LoginResponse refreshAsUser(String refreshToken) {
+        TokenRefreshRequest req = new TokenRefreshRequest();
+        req.setRefreshToken(refreshToken);
+        return authService.refreshToken(req);
+    }
+
+    private void stubRefreshJwt(String token) {
+        when(jwtUtil.isTokenValid(token)).thenReturn(true);
+        when(jwtUtil.isRefreshToken(token)).thenReturn(true);
+        when(jwtUtil.extractUsername(token)).thenReturn("testuser");
+        when(jwtUtil.extractRole(token)).thenReturn("user");
+    }
+
+    @Test
+    @DisplayName("复用检测 - 宽限期内重放上一代令牌放行并签发新令牌（并发重试不误杀）")
+    void refreshToken_GraceReplayOfPreviousToken_Accepted() {
+        String prevToken = "prev-refresh-token";
+        testUser.setRefreshToken(hashTokenLikeService("current-refresh-token"));
+        testUser.setPreviousRefreshToken(hashTokenLikeService(prevToken));
+        testUser.setRefreshRotatedAt(LocalDateTime.now().minusSeconds(10)); // 宽限期内
+
+        stubRefreshJwt(prevToken);
+        when(userRepository.findByUsername("testuser")).thenReturn(Optional.of(testUser));
+        when(jwtUtil.generateAccessToken("testuser", "user")).thenReturn("new-access");
+        when(jwtUtil.generateRefreshToken("testuser", "user")).thenReturn("new-refresh");
+
+        LoginResponse response = refreshAsUser(prevToken);
+
+        assertNotNull(response);
+        assertEquals("new-refresh", response.getRefreshToken());
+        // 轮换推进：previous 变为轮换前的当前哈希（"current-refresh-token"），
+        // refresh 变为新令牌哈希——被重放的 prev自此退出宽限窗口，再次提交即 REUSE_DETECTED
+        assertEquals(hashTokenLikeService("current-refresh-token"), testUser.getPreviousRefreshToken());
+        assertEquals(hashTokenLikeService("new-refresh"), testUser.getRefreshToken());
+        assertNotNull(testUser.getRefreshRotatedAt());
+    }
+
+    @Test
+    @DisplayName("复用检测 - 宽限期外复用上一代令牌判定盗用并吊销全部会话")
+    void refreshToken_ReuseBeyondGrace_RevokesAllSessions() {
+        String prevToken = "stolen-refresh-token";
+        testUser.setRefreshToken(hashTokenLikeService("current-refresh-token"));
+        testUser.setPreviousRefreshToken(hashTokenLikeService(prevToken));
+        testUser.setRefreshRotatedAt(LocalDateTime.now().minusSeconds(120)); // 超出 60 秒宽限期
+
+        stubRefreshJwt(prevToken);
+        when(userRepository.findByUsername("testuser")).thenReturn(Optional.of(testUser));
+
+        BusinessException exception = assertThrows(BusinessException.class,
+                () -> refreshAsUser(prevToken));
+        assertEquals("检测到异常登录活动，请重新登录", exception.getMessage());
+        // 全部会话被吊销：当前、上一代、轮换时间全部清空
+        assertNull(testUser.getRefreshToken());
+        assertNull(testUser.getPreviousRefreshToken());
+        assertNull(testUser.getRefreshRotatedAt());
+        assertNull(testUser.getAccessToken());
+    }
+
+    @Test
+    @DisplayName("复用检测 - 与当前及上一代均不匹配时直接拒绝（不吊销）")
+    void refreshToken_UnknownToken_RejectedWithoutRevocation() {
+        testUser.setRefreshToken(hashTokenLikeService("current-refresh-token"));
+        testUser.setPreviousRefreshToken(hashTokenLikeService("prev-refresh-token"));
+        testUser.setRefreshRotatedAt(LocalDateTime.now().minusSeconds(10));
+
+        stubRefreshJwt("totally-unrelated-token");
+        when(userRepository.findByUsername("testuser")).thenReturn(Optional.of(testUser));
+
+        BusinessException exception = assertThrows(BusinessException.class,
+                () -> refreshAsUser("totally-unrelated-token"));
+        assertEquals("Refresh token 已失效，请重新登录", exception.getMessage());
+        // 非复用攻击：会话保持原状（仅要求重新登录）
+        assertEquals(hashTokenLikeService("current-refresh-token"), testUser.getRefreshToken());
+        assertNotNull(testUser.getPreviousRefreshToken());
     }
 }

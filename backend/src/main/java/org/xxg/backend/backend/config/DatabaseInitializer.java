@@ -27,6 +27,26 @@ public class DatabaseInitializer implements CommandLineRunner {
     /** 默认管理员账号的初始密码（公开文档值，与 README 对齐） */
     private static final String DEFAULT_ADMIN_PASSWORD = "admin123";
 
+    /**
+     * 幂等添加表列：列不存在时执行 ALTER TABLE ADD COLUMN，已存在（或表尚不存在）时静默跳过。
+     * <p>仅用于启动期安全列迁移；表名/列名均为代码内常量，无注入面。</p>
+     *
+     * @param table       表名（代码内常量）
+     * @param column      列名（代码内常量）
+     * @param definition  列定义（类型 + NULL 约束）
+     */
+    private void addColumnIfMissing(String table, String column, String definition) {
+        try {
+            entityManager.createNativeQuery(
+                    "ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition)
+                    .executeUpdate();
+            log.info("Schema 迁移：已为 {} 添加列 {}", table, column);
+        } catch (Exception e) {
+            // 列已存在（重复列错误）或表尚不存在（全新安装由 DDL_AUTO 建表）均属正常
+            log.debug("Schema 迁移跳过 {}.{}: {}", table, column, e.getMessage());
+        }
+    }
+
     @PersistenceContext
     private EntityManager entityManager;
 
@@ -45,6 +65,7 @@ public class DatabaseInitializer implements CommandLineRunner {
     @Override
     @Transactional
     public void run(String... args) throws Exception {
+        // 列迁移由 ensureSchemaColumns() 在事务内执行
         // Validate critical security configs
         if (jwtSecret == null || jwtSecret.isEmpty()) {
             throw new RuntimeException("JWT_SECRET 环境变量未配置，应用无法启动");
@@ -70,6 +91,14 @@ public class DatabaseInitializer implements CommandLineRunner {
         } catch (Exception e) {
             log.debug("维护设置初始化跳过（表可能尚不存在）: {}", e.getMessage());
         }
+
+        // Refresh token 复用检测的列迁移：为存量库幂等添加 previous_refresh_token /
+        // refresh_rotated_at 两列（users / admins）。全新安装由 DDL_AUTO=update 直接建出，
+        // 存量库无需临时改 DDL_AUTO 重启——启动时自动补列。列已存在时静默跳过。
+        addColumnIfMissing("users", "previous_refresh_token", "VARCHAR(512) NULL");
+        addColumnIfMissing("users", "refresh_rotated_at", "DATETIME NULL");
+        addColumnIfMissing("admins", "previous_refresh_token", "VARCHAR(512) NULL");
+        addColumnIfMissing("admins", "refresh_rotated_at", "DATETIME NULL");
 
         // Ensure admin password is BCrypt encrypted
         // 安全修复：检测到明文密码时拒绝自动迁移，要求管理员通过重置流程设置 BCrypt 密码

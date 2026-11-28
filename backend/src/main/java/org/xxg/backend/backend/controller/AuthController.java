@@ -282,12 +282,16 @@ public class AuthController {
             userRepository.findByUsername(username).ifPresent(user -> {
                 user.setAccessToken(null);
                 user.setRefreshToken(null);
+                user.setPreviousRefreshToken(null);
+                user.setRefreshRotatedAt(null);
                 userRepository.save(user);
             });
             // 同时清除管理员表中的 token（管理员也可能通过此接口注销）
             adminRepository.findByUsername(username).ifPresent(admin -> {
                 admin.setAccessToken(null);
                 admin.setRefreshToken(null);
+                admin.setPreviousRefreshToken(null);
+                admin.setRefreshRotatedAt(null);
                 adminRepository.save(admin);
             });
             // Invalidate the JWT filter cache so the next request checks the DB immediately

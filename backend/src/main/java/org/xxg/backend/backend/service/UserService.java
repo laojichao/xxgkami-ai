@@ -272,8 +272,11 @@ public class UserService {
         user.setPassword(passwordUtil.encode(newPassword));
         user.setUpdateTime(LocalDateTime.now());
         // 安全修复：改密后吊销全部已签发 Token，防止旧会话在密码泄露后仍然有效
+        // （previous/rotatedAt 一并清空，残留的上一代哈希不得参与复用检测）
         user.setAccessToken(null);
         user.setRefreshToken(null);
+        user.setPreviousRefreshToken(null);
+        user.setRefreshRotatedAt(null);
         userRepository.save(user);
         jwtRequestFilter.invalidateAccountCache(user.getUsername(), "user");
     }

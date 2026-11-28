@@ -63,6 +63,14 @@ public class AuthService {
     /** OAuth 注册令牌有效期（分钟）：nonce 创建时间早于此期限的令牌拒绝 */
     private static final int OAUTH_REGISTER_TOKEN_TTL_MINUTES = 10;
 
+    /**
+     * Refresh token 复用检测的宽限期（秒）。
+     * <p>轮换后旧 refresh token 在此窗口内被再次提交视为客户端并发重试
+     * （响应丢失重发、多请求竞速等），放行并签发新令牌；超出窗口的复用
+     * 判定为令牌盗用，吊销全部会话。</p>
+     */
+    private static final int REFRESH_REUSE_GRACE_SECONDS = 60;
+
     private final AdminRepository adminRepository;
     private final UserRepository userRepository;
     private final VerificationCodeRepository verificationCodeRepository;
@@ -135,6 +143,10 @@ public class AuthService {
         // 生成并存储 Token
         String accessToken = jwtUtil.generateAccessToken(admin.getUsername(), "admin");
         String refreshToken = jwtUtil.generateRefreshToken(admin.getUsername(), "admin");
+        // 新登录重置复用检测基线：previous 清空使被顶下线的旧会话落入 INVALID
+        // （仅要求重新登录），而非 GRACE_REPLAY（会误放行过期会话的重放）
+        admin.setPreviousRefreshToken(null);
+        admin.setRefreshRotatedAt(null);
         storeHashedTokens(accessToken, refreshToken,
                 t -> admin.setAccessToken(t), t -> admin.setRefreshToken(t),
                 () -> { admin.setLastLogin(LocalDateTime.now()); adminRepository.save(admin); });
@@ -175,6 +187,10 @@ public class AuthService {
 
         String accessToken = jwtUtil.generateAccessToken(user.getUsername(), "user");
         String refreshToken = jwtUtil.generateRefreshToken(user.getUsername(), "user");
+        // 新登录重置复用检测基线：previous 清空使被顶下线的旧会话落入 INVALID
+        // （仅要求重新登录），而非 GRACE_REPLAY（会误放行过期会话的重放）
+        user.setPreviousRefreshToken(null);
+        user.setRefreshRotatedAt(null);
         storeHashedTokens(accessToken, refreshToken,
                 t -> user.setAccessToken(t), t -> user.setRefreshToken(t),
                 () -> {
@@ -530,14 +546,26 @@ public class AuthService {
 
         String username = jwtUtil.extractUsername(refreshToken);
         String role = jwtUtil.extractRole(refreshToken);
-
-        // 验证 refresh token 是否与数据库中存储的哈希值一致，防止已失效的 token 被重复使用
-        // 复用查询结果，避免后续再查一次数据库
         String hashedRefreshToken = hashToken(refreshToken);
+
         if ("admin".equals(role)) {
             Admin admin = adminRepository.findByUsername(username)
                     .orElseThrow(() -> new BusinessException("Refresh token 已失效，请重新登录"));
-            if (admin.getRefreshToken() == null || !admin.getRefreshToken().equals(hashedRefreshToken)) {
+            // 复用检测三态判定（详见 resolveRotationState）
+            RotationState state = resolveRotationState(admin.getRefreshToken(),
+                    admin.getPreviousRefreshToken(), admin.getRefreshRotatedAt(), hashedRefreshToken);
+            if (state == RotationState.REUSE_DETECTED) {
+                // 令牌盗用：旧 refresh token 在宽限期外被复用，吊销该账号全部会话
+                log.warn("[安全告警] 检测到 refresh token 复用攻击（admin: {}），已吊销全部会话", username);
+                admin.setAccessToken(null);
+                admin.setRefreshToken(null);
+                admin.setPreviousRefreshToken(null);
+                admin.setRefreshRotatedAt(null);
+                adminRepository.save(admin);
+                jwtRequestFilter.invalidateAccountCache(username, "admin");
+                throw new BusinessException("检测到异常登录活动，请重新登录");
+            }
+            if (state == RotationState.INVALID) {
                 throw new BusinessException("Refresh token 已失效，请重新登录");
             }
             // 安全修复：刷新 token 时校验账号当前状态，防止被锁定账号继续刷新 token
@@ -550,8 +578,11 @@ public class AuthService {
             String newAccessToken = jwtUtil.generateAccessToken(username, role);
             String newRefreshToken = jwtUtil.generateRefreshToken(username, role);
 
+            // 轮换：当前哈希移入 previous（供宽限期内的并发重试识别），记录轮换时间
             admin.setAccessToken(hashToken(newAccessToken));
+            admin.setPreviousRefreshToken(admin.getRefreshToken());
             admin.setRefreshToken(hashToken(newRefreshToken));
+            admin.setRefreshRotatedAt(LocalDateTime.now());
             adminRepository.save(admin);
 
             Map<String, Object> userInfo = new HashMap<>();
@@ -566,7 +597,20 @@ public class AuthService {
         } else {
             User user = userRepository.findByUsername(username)
                     .orElseThrow(() -> new BusinessException("Refresh token 已失效，请重新登录"));
-            if (user.getRefreshToken() == null || !user.getRefreshToken().equals(hashedRefreshToken)) {
+            // 复用检测三态判定（详见 resolveRotationState）
+            RotationState state = resolveRotationState(user.getRefreshToken(),
+                    user.getPreviousRefreshToken(), user.getRefreshRotatedAt(), hashedRefreshToken);
+            if (state == RotationState.REUSE_DETECTED) {
+                log.warn("[安全告警] 检测到 refresh token 复用攻击（user: {}），已吊销全部会话", username);
+                user.setAccessToken(null);
+                user.setRefreshToken(null);
+                user.setPreviousRefreshToken(null);
+                user.setRefreshRotatedAt(null);
+                userRepository.save(user);
+                jwtRequestFilter.invalidateAccountCache(username, "user");
+                throw new BusinessException("检测到异常登录活动，请重新登录");
+            }
+            if (state == RotationState.INVALID) {
                 throw new BusinessException("Refresh token 已失效，请重新登录");
             }
             // 安全修复：刷新 token 时校验账号当前状态，防止被禁用/锁定账号继续刷新 token
@@ -582,8 +626,11 @@ public class AuthService {
             String newAccessToken = jwtUtil.generateAccessToken(username, role);
             String newRefreshToken = jwtUtil.generateRefreshToken(username, role);
 
+            // 轮换：当前哈希移入 previous（供宽限期内的并发重试识别），记录轮换时间
             user.setAccessToken(hashToken(newAccessToken));
+            user.setPreviousRefreshToken(user.getRefreshToken());
             user.setRefreshToken(hashToken(newRefreshToken));
+            user.setRefreshRotatedAt(LocalDateTime.now());
             userRepository.save(user);
 
             Map<String, Object> userInfo = new HashMap<>();
@@ -596,6 +643,56 @@ public class AuthService {
                     .userInfo(userInfo)
                     .build();
         }
+    }
+
+    /** Refresh token 轮换状态判定结果 */
+    private enum RotationState {
+        /** 与当前存储哈希一致：正常刷新 */
+        VALID,
+        /** 与上一代哈希一致且在宽限期内：并发重试，放行并签发新令牌 */
+        GRACE_REPLAY,
+        /** 与上一代哈希一致但超出宽限期：判定令牌盗用，需吊销全部会话 */
+        REUSE_DETECTED,
+        /** 与当前及上一代均不匹配（或会话已注销）：直接拒绝 */
+        INVALID
+    }
+
+    /**
+     * 判定 refresh token 的轮换状态（复用检测核心）。
+     * <p>三态设计用于兼顾安全与可用性：</p>
+     * <ul>
+     *   <li>{@link RotationState#VALID}：提交的是当前有效令牌，正常轮换</li>
+     *   <li>{@link RotationState#GRACE_REPLAY}：提交的是上一代令牌且距最近轮换未超过
+     *       {@link #REFRESH_REUSE_GRACE_SECONDS} 秒——典型场景为客户端并发发送多个
+     *       刷新请求、或首个响应在网络上丢失后重发。放行可避免正常用户被踢下线</li>
+     *   <li>{@link RotationState#REUSE_DETECTED}：上一代令牌在宽限期后再次出现——
+     *       新令牌已被合法客户端持有并使用过一段时间，旧令牌不应再被任何一方持有，
+     *       出现即视为泄露/盗用</li>
+     * </ul>
+     * <p>多设备登录不受影响：登录（adminLogin/userLogin）会重置 previous 与轮换时间，
+     * 被顶下线的会话提交的是更早的令牌，落入 {@link RotationState#INVALID}，
+     * 仅要求重新登录（而非全设备吊销）。</p>
+     *
+     * @param currentHash  数据库中的当前 refresh token 哈希
+     * @param previousHash 数据库中的上一代 refresh token 哈希（可为 null）
+     * @param rotatedAt    最近轮换时间（可为 null）
+     * @param presentedHash 本次提交的 refresh token 哈希
+     * @return 轮换状态
+     */
+    private RotationState resolveRotationState(String currentHash, String previousHash,
+                                               LocalDateTime rotatedAt, String presentedHash) {
+        if (currentHash != null && currentHash.equals(presentedHash)) {
+            return RotationState.VALID;
+        }
+        if (previousHash != null && previousHash.equals(presentedHash)) {
+            // 无轮换时间戳视为历史数据：保守判定为无效（不误吊销，也不放行）
+            if (rotatedAt != null
+                    && rotatedAt.plusSeconds(REFRESH_REUSE_GRACE_SECONDS).isAfter(LocalDateTime.now())) {
+                return RotationState.GRACE_REPLAY;
+            }
+            return RotationState.REUSE_DETECTED;
+        }
+        return RotationState.INVALID;
     }
 
     /**
@@ -695,6 +792,8 @@ public class AuthService {
         // 攻击者的会话可无限延续，直到受害者本人再次登录触发轮换为止。
         user.setAccessToken(null);
         user.setRefreshToken(null);
+        user.setPreviousRefreshToken(null);
+        user.setRefreshRotatedAt(null);
         userRepository.save(user);
         jwtRequestFilter.invalidateAccountCache(user.getUsername(), "user");
     }

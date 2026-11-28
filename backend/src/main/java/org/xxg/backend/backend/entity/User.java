@@ -79,6 +79,20 @@ public class User {
     @Column(name = "refresh_token", length = 512)
     private String refreshToken; // JWT刷新令牌
 
+    /**
+     * 上一代刷新令牌哈希（refresh token 复用检测用）。
+     * <p>轮换时旧哈希移入此列：宽限期内（60秒）复用旧 token 视为并发重试放行；
+     * 超出宽限期复用视为盗用，吊销全部会话。</p>
+     */
+    @JsonIgnore
+    @Column(name = "previous_refresh_token", length = 512)
+    private String previousRefreshToken;
+
+    /** 最近一次 refresh token 轮换时间（宽限期计算基准） */
+    @JsonIgnore
+    @Column(name = "refresh_rotated_at")
+    private LocalDateTime refreshRotatedAt;
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
