@@ -725,12 +725,16 @@ const createKeys = () => {
     // 缺少该字段会导致时长卡没有过期时间（永不过期）。
     duration: newKey.card_type === 'time' ? newKey.duration : 0,
     days: newKey.card_type === 'time' ? newKey.duration : null,
-    totalCount: newKey.card_type === 'time' ? 0 : newKey.total_count,
+    // totalCount 仅次数卡有意义：时间卡必须传 null 而非 0，
+    // 后端 DTO 的 @Min(1) 校验对 0 直接拒绝（400 参数验证失败），对 null 放行
+    totalCount: newKey.card_type === 'time' ? null : newKey.total_count,
     verifyMethod: newKey.verify_method,
     encryptionType: newKey.encryption_type,
-    allowReverify: newKey.allow_reverify,
-    stackTimeIfSameMachine: newKey.stack_time_if_same_machine,
-    allowSelfUnbind: newKey.allow_self_unbind
+    // 后端 DTO 为 Boolean 类型：提交 1/0 数字会被 Jackson 严格绑定拒绝，
+    // 统一转成布尔值
+    allowReverify: Boolean(newKey.allow_reverify),
+    stackTimeIfSameMachine: Boolean(newKey.stack_time_if_same_machine),
+    allowSelfUnbind: Boolean(newKey.allow_self_unbind)
   }
 
   emit('create-keys', keyData)

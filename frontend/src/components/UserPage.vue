@@ -166,7 +166,9 @@
             </template>
             <el-table :data="recentRecords" style="width: 100%">
               <el-table-column prop="cardKey" label="卡密" width="200" show-overflow-tooltip />
-              <el-table-column prop="useTime" label="使用时间" width="180" />
+              <el-table-column label="使用时间" width="180">
+                <template #default="scope">{{ formatBackendDate(scope.row.useTime) }}</template>
+              </el-table-column>
               <el-table-column prop="deviceId" label="设备ID" show-overflow-tooltip />
               <el-table-column prop="status" label="状态" width="100">
                 <template #default="scope">
@@ -209,9 +211,9 @@
                   <el-tag :type="getStatusType(queryResult.status)" effect="plain">{{ getStatusText(queryResult.status) }}</el-tag>
                 </el-descriptions-item>
                 <el-descriptions-item label="类型">{{ queryResult.cardType === 'time' ? '时间卡' : '次数卡' }}</el-descriptions-item>
-                <el-descriptions-item label="创建时间">{{ queryResult.createTime }}</el-descriptions-item>
-                <el-descriptions-item label="使用时间">{{ queryResult.useTime || '未使用' }}</el-descriptions-item>
-                <el-descriptions-item label="过期时间">{{ queryResult.expireTime || '永久有效' }}</el-descriptions-item>
+                <el-descriptions-item label="创建时间">{{ formatBackendDate(queryResult.createTime) }}</el-descriptions-item>
+                <el-descriptions-item label="使用时间">{{ queryResult.useTime ? formatBackendDate(queryResult.useTime) : '未使用' }}</el-descriptions-item>
+                <el-descriptions-item label="过期时间">{{ queryResult.expireTime ? formatBackendDate(queryResult.expireTime) : '永久有效' }}</el-descriptions-item>
                 <el-descriptions-item v-if="queryResult.cardType === 'time'" label="时长">{{ queryResult.duration }} 天</el-descriptions-item>
                 <el-descriptions-item v-if="queryResult.cardType === 'count'" label="总次数">{{ queryResult.totalCount }}</el-descriptions-item>
                 <el-descriptions-item v-if="queryResult.cardType === 'count'" label="剩余次数">{{ queryResult.remainingCount }}</el-descriptions-item>
@@ -231,7 +233,9 @@
           <el-card shadow="never">
             <el-table :data="paginatedRecords" style="width: 100%" v-loading="loading">
               <el-table-column prop="cardKey" label="卡密" width="200" show-overflow-tooltip />
-              <el-table-column prop="useTime" label="使用时间" width="180" />
+              <el-table-column label="使用时间" width="180">
+                <template #default="scope">{{ formatBackendDate(scope.row.useTime) }}</template>
+              </el-table-column>
               <el-table-column prop="deviceId" label="设备ID" show-overflow-tooltip />
               <el-table-column prop="ipAddress" label="IP地址" width="140" />
               <el-table-column prop="status" label="状态" width="100">
@@ -273,9 +277,15 @@
                   <el-tag :type="getStatusType(scope.row.status)" effect="plain">{{ getStatusText(scope.row.status) }}</el-tag>
                 </template>
               </el-table-column>
-              <el-table-column prop="createTime" label="创建时间" width="180" />
-              <el-table-column prop="useTime" label="使用时间" width="180" />
-              <el-table-column prop="expireTime" label="过期时间" width="180" />
+              <el-table-column label="创建时间" width="180">
+                <template #default="scope">{{ formatBackendDate(scope.row.createTime) }}</template>
+              </el-table-column>
+              <el-table-column label="使用时间" width="180">
+                <template #default="scope">{{ formatBackendDate(scope.row.useTime) }}</template>
+              </el-table-column>
+              <el-table-column label="过期时间" width="180">
+                <template #default="scope">{{ formatBackendDate(scope.row.expireTime) }}</template>
+              </el-table-column>
               <el-table-column label="操作" width="120">
                 <template #default="scope">
                   <el-button
@@ -466,7 +476,9 @@
                   <el-text type="danger">¥{{ scope.row.totalPrice }}</el-text>
                 </template>
               </el-table-column>
-              <el-table-column prop="purchaseTime" label="购买时间" width="160" />
+              <el-table-column label="购买时间" width="160">
+                <template #default="scope">{{ formatBackendDate(scope.row.purchaseTime) }}</template>
+              </el-table-column>
               <el-table-column prop="status" label="状态" width="100">
                 <template #default="scope">
                   <el-tag :type="getOrderStatusType(scope.row.status)" effect="plain">
@@ -701,9 +713,9 @@
           <el-tag :type="getStatusType(selectedCard.status)" effect="plain">{{ getStatusText(selectedCard.status) }}</el-tag>
         </el-descriptions-item>
         <el-descriptions-item label="类型">{{ selectedCard.cardType === 'time' ? '时间卡' : '次数卡' }}</el-descriptions-item>
-        <el-descriptions-item label="创建时间">{{ selectedCard.createTime }}</el-descriptions-item>
-        <el-descriptions-item label="使用时间">{{ selectedCard.useTime || '未使用' }}</el-descriptions-item>
-        <el-descriptions-item label="过期时间">{{ selectedCard.expireTime || '无' }}</el-descriptions-item>
+        <el-descriptions-item label="创建时间">{{ formatBackendDate(selectedCard.createTime) }}</el-descriptions-item>
+        <el-descriptions-item label="使用时间">{{ selectedCard.useTime ? formatBackendDate(selectedCard.useTime) : '未使用' }}</el-descriptions-item>
+        <el-descriptions-item label="过期时间">{{ selectedCard.expireTime ? formatBackendDate(selectedCard.expireTime) : '无' }}</el-descriptions-item>
         <el-descriptions-item v-if="selectedCard.cardType === 'time'" label="时长">{{ selectedCard.duration }} 天</el-descriptions-item>
         <el-descriptions-item v-if="selectedCard.cardType === 'count'" label="总次数">{{ selectedCard.totalCount }}</el-descriptions-item>
         <el-descriptions-item v-if="selectedCard.cardType === 'count'" label="剩余次数">{{ selectedCard.remainingCount }}</el-descriptions-item>
@@ -721,7 +733,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { userProfileApi, cardApi, pricingApi, orderApi, settingsApi, paymentApi, authApi } from '../services/api.js'
-import { parseBackendDate } from '../utils/parseDate.js'
+import { parseBackendDate, formatBackendDate } from '../utils/parseDate.js'
 import UserSettingsPage from './UserSettingsPage.vue'
 import logger from '../utils/logger'
 
@@ -1100,6 +1112,7 @@ const fetchOrders = async () => {
                 // 以下字段 UserCardResponse 均已返回：此前映射遗漏导致查询结果面板
                 // 中时长卡显示"未激活"、已绑卡显示"未绑定"、次数列恒为空白
                 cardType: card.cardType || card.card_type,
+                duration: card.duration,
                 totalCount: card.totalCount || card.total_count,
                 remainingCount: card.remainingCount || card.remaining_count,
                 machineCode: card.machineCode || card.machine_code,
@@ -1531,7 +1544,7 @@ const getOrderStatusText = (status) => {
 
 const viewOrderDetail = (order) => {
   ElMessageBox.alert(
-    `订单号：${order.orderNo}\n卡密类型：${order.cardType === 'time' ? '时间卡' : '次数卡'}\n规格：${order.specification}\n数量：${order.quantity}\n总价：¥${order.totalPrice}\n购买时间：${order.purchaseTime}`,
+    `订单号：${order.orderNo}\n卡密类型：${order.cardType === 'time' ? '时间卡' : '次数卡'}\n规格：${order.specification}\n数量：${order.quantity}\n总价：¥${order.totalPrice}\n购买时间：${formatBackendDate(order.purchaseTime)}`,
     '订单详情',
     {
       confirmButtonText: '确定'

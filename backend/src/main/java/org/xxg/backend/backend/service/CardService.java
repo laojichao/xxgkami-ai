@@ -686,13 +686,20 @@ public class CardService {
         Object[] row = cardRepository.aggregateStats(
                 LocalDateTime.now().toLocalDate().atStartOfDay(),
                 Card.CardType.time, Card.CardType.count);
-        stats.put("totalCards", row[0] != null ? ((Number) row[0]).longValue() : 0L);
-        stats.put("unusedCards", row[1] != null ? ((Number) row[1]).longValue() : 0L);
-        stats.put("usedCards", row[2] != null ? ((Number) row[2]).longValue() : 0L);
-        stats.put("disabledCards", row[3] != null ? ((Number) row[3]).longValue() : 0L);
-        stats.put("timeCards", row[4] != null ? ((Number) row[4]).longValue() : 0L);
-        stats.put("countCards", row[5] != null ? ((Number) row[5]).longValue() : 0L);
-        stats.put("todayCards", row[6] != null ? ((Number) row[6]).longValue() : 0L);
+        // JPQL 多列聚合查询声明为 Object[] 返回时，Spring Data 会把单行结果再包一层
+        // Object[]（row[0] 是 Object[] 而非 Number），直接下标取值触发
+        // ClassCastException → /stats/dashboard 500，概览页统计全部归零。
+        // 此处检测嵌套并解包，兼容两种返回形态。
+        if (row.length == 1 && row[0] instanceof Object[] inner) {
+            row = inner;
+        }
+        stats.put("totalCards", row.length > 0 && row[0] instanceof Number n0 ? n0.longValue() : 0L);
+        stats.put("unusedCards", row.length > 1 && row[1] instanceof Number n1 ? n1.longValue() : 0L);
+        stats.put("usedCards", row.length > 2 && row[2] instanceof Number n2 ? n2.longValue() : 0L);
+        stats.put("disabledCards", row.length > 3 && row[3] instanceof Number n3 ? n3.longValue() : 0L);
+        stats.put("timeCards", row.length > 4 && row[4] instanceof Number n4 ? n4.longValue() : 0L);
+        stats.put("countCards", row.length > 5 && row[5] instanceof Number n5 ? n5.longValue() : 0L);
+        stats.put("todayCards", row.length > 6 && row[6] instanceof Number n6 ? n6.longValue() : 0L);
         return stats;
     }
 

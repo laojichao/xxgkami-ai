@@ -28,6 +28,8 @@ public class UserCardResponse {
     private Integer status;
     /** time / count */
     private String cardType;
+    /** 时长卡的持续天数（前端卡密详情"时长 X 天"展示依赖此字段） */
+    private Integer duration;
     private Integer totalCount;
     private Integer remainingCount;
     private LocalDateTime createTime;
@@ -54,6 +56,7 @@ public class UserCardResponse {
         resp.setCardKey(card.getCardKey());
         resp.setStatus(card.getStatus());
         resp.setCardType(card.getCardType() != null ? card.getCardType().name() : null);
+        resp.setDuration(card.getDuration());
         resp.setTotalCount(card.getTotalCount());
         resp.setRemainingCount(card.getRemainingCount());
         resp.setCreateTime(card.getCreateTime());

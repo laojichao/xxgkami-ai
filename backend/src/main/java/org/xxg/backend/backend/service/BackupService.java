@@ -77,6 +77,11 @@ public class BackupService {
         cmd.add("--user=" + dbUser);
         cmd.add("--host=" + dbHost);
         cmd.add("--port=" + dbPort);
+        // MySQL 5.7.7+ 默认 dump tablespaces，需要 root 的 PROCESS 权限；
+        // 共享主机/受限账号（如宝塔 www 环境的受限 root）会报
+        // "Access denied; you need (at least one of) the PROCESS privilege(s)"
+        // 并残留 .err 文件。表空间信息仅影响 InnoDB 传输表空间导入，普通备份恢复不需要。
+        cmd.add("--no-tablespaces");
         cmd.add(dbName);
         ProcessBuilder pb = new ProcessBuilder(cmd);
         if (!dbPass.isEmpty()) pb.environment().put("MYSQL_PWD", dbPass);

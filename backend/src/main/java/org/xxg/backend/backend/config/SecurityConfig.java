@@ -63,7 +63,10 @@ public class SecurityConfig {
             }
         }
         config.setAllowedOrigins(Arrays.asList(origins));
-        config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        // PATCH 必须在列表内：前端卡密暂停/启用用 PATCH /cards/admin/{id}/status，
+        // 缺失时该请求即使同源（带 Origin 头）也会被 Spring CORS 校验拒绝（403
+        // Invalid CORS request），表现为"暂停/启用按钮点击无效果"
+        config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         config.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "X-Requested-With", "Origin"));
         config.setAllowCredentials(true);
         config.setMaxAge(3600L);

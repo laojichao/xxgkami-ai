@@ -15,3 +15,23 @@ export function parseBackendDate(value) {
   // 空格分隔 → "T" 分隔（兼容 Safari），其余原样交给原生解析
   return new Date(String(value).replace(' ', 'T'))
 }
+
+/**
+ * 格式化后端时间为本地可读字符串（yyyy-MM-dd HH:mm）。
+ *
+ * 用户端此前直接输出后端原始串（Jackson 序列化的 ISO 带毫秒，如
+ * "2026-11-29T07:08:31.735207"），表格与详情里可读性差。所有展示
+ * 后端时间字段的地方统一经由本函数格式化。
+ *
+ * @param {string|null|undefined} value 后端时间字符串
+ * @param {boolean} [withSeconds=false] 是否保留秒
+ * @returns {string} 格式化结果；空值/非法输入返回 '-'
+ */
+export function formatBackendDate(value, withSeconds = false) {
+  const d = parseBackendDate(value)
+  if (isNaN(d.getTime())) return '-'
+  const pad2 = (n) => String(n).padStart(2, '0')
+  const date = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}${withSeconds ? ':' + pad2(d.getSeconds()) : ''}`
+  return `${date} ${time}`
+}

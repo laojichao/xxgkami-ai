@@ -37,12 +37,25 @@ public class DatabaseInitializer implements CommandLineRunner {
      */
     private void addColumnIfMissing(String table, String column, String definition) {
         try {
+            // 先查 information_schema 再决定是否加列：列已存在时直接跳过，
+            // 避免 ALTER 的 SQL 异常把 @Transactional 事务标记为 rollback-only
+            // （全新安装 DDL_AUTO=update 建表后列已存在，异常路径会导致启动失败）。
+            Object exists = entityManager.createNativeQuery(
+                    "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                    + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND COLUMN_NAME = ?2")
+                    .setParameter(1, table)
+                    .setParameter(2, column)
+                    .getSingleResult();
+            if (exists instanceof Number && ((Number) exists).intValue() > 0) {
+                log.debug("Schema 迁移跳过 {}.{}: 列已存在", table, column);
+                return;
+            }
             entityManager.createNativeQuery(
                     "ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition)
                     .executeUpdate();
             log.info("Schema 迁移：已为 {} 添加列 {}", table, column);
         } catch (Exception e) {
-            // 列已存在（重复列错误）或表尚不存在（全新安装由 DDL_AUTO 建表）均属正常
+            // 保留兜底：并发迁移或 information_schema 查询失败时静默跳过
             log.debug("Schema 迁移跳过 {}.{}: {}", table, column, e.getMessage());
         }
     }
