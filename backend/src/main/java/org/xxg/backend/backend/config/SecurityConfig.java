@@ -159,6 +159,8 @@ public class SecurityConfig {
                 // === 管理员专属接口 ===
                 .requestMatchers("/admin/**", "/cards/admin/**", "/cards/generate",
                         "/cards/stats", "/cards/trend", "/users/admin/**",
+                        // 管理员改密（首登强制改密流程依赖；@PreAuthorize 双重校验 ADMIN）
+                        "/auth/admin/password",
                         "/settings/**", "/stats/**", "/monitor/**",
                         "/maintenance/**", "/backup/**", "/security/**",
                         "/online-users/**", "/online/list", "/online/check/**", "/card-pricing/admin/**",

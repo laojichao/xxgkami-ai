@@ -119,16 +119,34 @@ public class TotpService {
      * Decrypt a TOTP secret that was encrypted by {@link #encryptSecret(String)}.
      * <p>v2: 前缀密文使用 TOTP_ENCRYPTION_KEY 派生密钥解密；无前缀密文
      * （存量数据）回退到旧 jwt.secret 派生密钥，保证轮换/迁移期间平滑过渡。</p>
-     * @param encryptedSecret Base64 编码字符串 (IV + ciphertext)，可选 "v2:" 前缀
+     * <p>历史版本兼容：本系统更早版本曾把 TOTP secret 明文入库（无加密直接存储）。
+     * 此类值不是合法的 Base64 密文（Base64 解码失败或长度不足以容纳 12 字节 IV +
+     * 16 字节 GCM tag），解密必抛异常导致 enable/disable 等依赖解密的流程
+     * 全部失败。对此类旧明文直接原样返回——TOTP secret 本身即 Base32 密钥，
+     * 直接可用于验证；下次 setup/enable 流程会以 v2 密文重写。</p>
+     * @param encryptedSecret Base64 编码字符串 (IV + ciphertext)，可选 "v2:" 前缀；兼容历史明文
      * @return the plaintext TOTP secret
      */
     public String decryptSecret(String encryptedSecret) {
+        if (encryptedSecret == null || encryptedSecret.isBlank()) {
+            throw new RuntimeException("TOTP 密钥解密失败：密文为空");
+        }
+        boolean v2 = encryptedSecret.startsWith(V2_PREFIX);
+        String payload = v2 ? encryptedSecret.substring(V2_PREFIX.length()) : encryptedSecret;
+        // 历史明文识别：非 v2 前缀且不是合法 Base64 密文（解码失败或长度 < 28 字节
+        // = 12 IV + 16 tag 最小密文），按旧明文原样返回
+        byte[] decoded;
         try {
-            boolean v2 = encryptedSecret.startsWith(V2_PREFIX);
-            String payload = v2 ? encryptedSecret.substring(V2_PREFIX.length()) : encryptedSecret;
+            decoded = Base64.getDecoder().decode(payload);
+        } catch (IllegalArgumentException e) {
+            if (v2) throw new RuntimeException("TOTP 密钥解密失败：非法的 v2 密文", e);
+            return encryptedSecret; // 历史明文
+        }
+        if (!v2 && decoded.length < GCM_IV_LENGTH + 16) {
+            return encryptedSecret; // 历史明文（20 字节 Base32 secret 解码约 15 字节）
+        }
+        try {
             SecretKey key = v2 ? deriveAesKeyV2() : deriveLegacyKey();
-
-            byte[] decoded = Base64.getDecoder().decode(payload);
             ByteBuffer buffer = ByteBuffer.wrap(decoded);
 
             byte[] iv = new byte[GCM_IV_LENGTH];

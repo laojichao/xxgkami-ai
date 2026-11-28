@@ -1097,6 +1097,13 @@ const fetchOrders = async () => {
             myCards.value = cardsResult.data.map(card => ({
                 cardKey: card.cardKey || card.card_key,
                 status: card.status,
+                // 以下字段 UserCardResponse 均已返回：此前映射遗漏导致查询结果面板
+                // 中时长卡显示"未激活"、已绑卡显示"未绑定"、次数列恒为空白
+                cardType: card.cardType || card.card_type,
+                totalCount: card.totalCount || card.total_count,
+                remainingCount: card.remainingCount || card.remaining_count,
+                machineCode: card.machineCode || card.machine_code,
+                allowSelfUnbind: card.allowSelfUnbind ?? card.allow_self_unbind,
                 createTime: card.createTime || card.create_time,
                 useTime: card.useTime || card.use_time,
                 expireTime: card.expireTime || card.expire_time

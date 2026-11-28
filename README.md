@@ -69,6 +69,11 @@ xxgkami-ai/
 - Token 自动刷新（401 拦截器 + Mutex 防并发）
 - Token 持久化（Android SharedPreferences）
 - ProGuard 代码混淆（Android Release 构建）
+- Refresh Token 复用检测（60 秒宽限期内并发重试放行，超期复用判定盗用并吊销全部会话）
+- 首登强制改密（默认管理员凭据首次登录必须修改，否则无法进入后台）
+- OAuth 注册令牌 HMAC 验签 + 一次性 nonce 消费（防匿名绕过邮箱验证建号）
+- CSV/Excel 导出公式注入中和（机器码/IP 等客户端可控列）
+- TOTP 密文独立加密密钥（可选 TOTP_ENCRYPTION_KEY，v2 前缀标识）
 
 ## 快速开始
 
@@ -98,6 +103,9 @@ cp .env.example .env
 | `CORS_ALLOWED_ORIGINS` | 否 | CORS 允许域名，默认 localhost:3000,5173 |
 | `MAIL_HOST/USERNAME/PASSWORD` | 否 | 邮件服务配置 |
 | `LOG_LEVEL` | 否 | 日志级别，默认 INFO |
+| `TOTP_ENCRYPTION_KEY` | 否 | TOTP 密钥加密密钥。配置后与 JWT_SECRET 解耦，轮换 JWT 密钥不影响已配置的 TOTP |
+| `OAUTH_REGISTER_TOKEN_SECRET` | 否 | OAuth 注册令牌验签密钥（与聚合登录网关共享）。**未配置时 /auth/register-bind 全部拒绝** |
+| `PAYMENT_CALLBACK_IP_WHITELIST` | 否 | 支付回调 IP 白名单（逗号分隔网关出口 IP）。配置后回调先验 IP 再验签 |
 
 ### 方式一：Docker 部署（推荐）
 

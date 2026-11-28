@@ -98,6 +98,36 @@
         v-if="activeTab === 'system_info'"
       />
     </main>
+
+    <!-- 首登强制改密弹窗：不可关闭，必须完成改密才能继续使用后台 -->
+    <el-dialog
+      v-model="pwdDialogVisible"
+      title="安全要求：请修改默认密码"
+      width="420px"
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+      :show-close="false"
+    >
+      <el-alert type="warning" :closable="false" show-icon
+        title="当前账号使用的是公开文档中的默认密码，必须修改后才能继续操作" />
+      <el-form label-width="90px" style="margin-top: 14px">
+        <el-form-item label="原密码">
+          <el-input v-model="pwdForm.oldPassword" type="password" show-password />
+        </el-form-item>
+        <el-form-item label="新密码">
+          <el-input v-model="pwdForm.newPassword" type="password" show-password
+            placeholder="8-50位，含大小写字母和数字" />
+        </el-form-item>
+        <el-form-item label="确认密码">
+          <el-input v-model="pwdForm.confirmPassword" type="password" show-password />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button type="primary" :loading="pwdSubmitting" @click="submitPasswordChange">
+          修改密码并重新登录
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -176,6 +206,44 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['logout', 'update:totp-enabled'])
+
+// === 首登强制改密（默认管理员凭据为公开文档值，创建时置 must_change_password=1）===
+const mustChangePassword = ref(Boolean(props.userInfo?.mustChangePassword))
+const pwdDialogVisible = ref(false)
+const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' })
+const pwdSubmitting = ref(false)
+
+const openPwdDialog = () => {
+  pwdForm.oldPassword = ''
+  pwdForm.newPassword = ''
+  pwdForm.confirmPassword = ''
+  pwdDialogVisible.value = true
+}
+
+/** 提交管理员改密：成功后清除标记并登出（后端已吊销全部会话，前端回到登录页） */
+const submitPasswordChange = async () => {
+  if (!pwdForm.newPassword || pwdForm.newPassword !== pwdForm.confirmPassword) {
+    ElMessage.error('两次输入的新密码不一致')
+    return
+  }
+  pwdSubmitting.value = true
+  try {
+    const { authApi } = await import('../services/api.js')
+    const res = await authApi.changeAdminPassword(pwdForm.oldPassword, pwdForm.newPassword)
+    if (res.success) {
+      ElMessage.success('密码修改成功，请重新登录')
+      mustChangePassword.value = false
+      pwdDialogVisible.value = false
+      emit('logout')
+    } else {
+      ElMessage.error(res.message || '密码修改失败')
+    }
+  } catch (e) {
+    ElMessage.error(e.message || '密码修改失败')
+  } finally {
+    pwdSubmitting.value = false
+  }
+}
 
 // 响应式数据
 const activeTab = ref('overview')
@@ -447,6 +515,10 @@ const handleTotpEnabledChange = (enabled) => {
 
 // 初始化数据
 onMounted(async () => {
+  // 首登强制改密：标记置位时立即弹窗（不可关闭）
+  if (mustChangePassword.value) {
+    openPwdDialog()
+  }
   // 从 API 加载数据
   try {
     const featuresRes = await publicApi.getFeatures().catch(() => ({ data: [] }))

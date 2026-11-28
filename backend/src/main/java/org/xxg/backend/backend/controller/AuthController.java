@@ -59,6 +59,7 @@ public class AuthController {
     private final JwtRequestFilter jwtRequestFilter;
     private final OAuthStateRepository oauthStateRepository;
     private final EmailService emailService;
+    private final org.xxg.backend.backend.util.PasswordUtil passwordUtil;
 
     /** CORS 允许域名（与 SecurityConfig 共用同一配置项），用于 set-cookies 来源校验 */
     @Value("${cors.allowed-origins:http://localhost:3000,http://localhost:5173}")
@@ -77,7 +78,8 @@ public class AuthController {
     public AuthController(AuthService authService, UserRepository userRepository,
                           AdminRepository adminRepository, TotpService totpService,
                           JwtUtil jwtUtil, JwtRequestFilter jwtRequestFilter,
-                          OAuthStateRepository oauthStateRepository, EmailService emailService) {
+                          OAuthStateRepository oauthStateRepository, EmailService emailService,
+                          org.xxg.backend.backend.util.PasswordUtil passwordUtil) {
         this.authService = authService;
         this.userRepository = userRepository;
         this.adminRepository = adminRepository;
@@ -86,6 +88,7 @@ public class AuthController {
         this.jwtRequestFilter = jwtRequestFilter;
         this.oauthStateRepository = oauthStateRepository;
         this.emailService = emailService;
+        this.passwordUtil = passwordUtil;
         // 每 2 分钟清理过期 state
         stateCleanup.scheduleAtFixedRate(this::cleanupExpiredStates, 2, 2, TimeUnit.MINUTES);
     }
@@ -367,6 +370,44 @@ public class AuthController {
         }
         adminRepository.save(admin);
         return ResponseEntity.ok(ApiResponse.ok("更新成功"));
+    }
+
+    /**
+     * 管理员修改自己的密码。
+     * <p>安全修复：默认管理员凭据为公开文档值，创建时必须置 must_change_password=1，
+     * 首次登录强制改密。此前无任何管理员改密端点（/user/password 按 users 表查询，
+     * 管理员账号不在其中直接 400），must_change_password 标记永远无法清除。</p>
+     *
+     * @param auth    当前认证信息（须为 ADMIN）
+     * @param request 改密请求（旧密码 + 新密码）
+     * @return 操作结果
+     */
+    @PreAuthorize("hasRole('ADMIN')")
+    @PostMapping("/admin/password")
+    public ResponseEntity<ApiResponse<Void>> changeAdminPassword(Authentication auth,
+                                                                 @Valid @RequestBody ChangePasswordRequest request) {
+        if (auth == null) return ResponseEntity.status(401).body(ApiResponse.error("未登录"));
+        Admin admin = adminRepository.findByUsername(auth.getName())
+                .orElseThrow(() -> new BusinessException("管理员不存在"));
+        if (!passwordUtil.matches(request.getOldPassword(), admin.getPassword())) {
+            throw new BusinessException("原密码错误");
+        }
+        String newPassword = request.getNewPassword();
+        if (newPassword == null || newPassword.length() < 8 || newPassword.length() > 50
+                || !newPassword.matches(".*[A-Z].*") || !newPassword.matches(".*[a-z].*")
+                || !newPassword.matches(".*\\d.*")) {
+            throw new BusinessException("密码必须为8-50位且包含大小写字母和数字");
+        }
+        admin.setPassword(passwordUtil.encode(newPassword));
+        // 强制改密流程完成：清除首登标记，同时吊销全部会话（与用户改密路径对齐）
+        admin.setMustChangePassword(false);
+        admin.setAccessToken(null);
+        admin.setRefreshToken(null);
+        admin.setPreviousRefreshToken(null);
+        admin.setRefreshRotatedAt(null);
+        adminRepository.save(admin);
+        jwtRequestFilter.invalidateAccountCache(admin.getUsername(), "admin");
+        return ResponseEntity.ok(ApiResponse.ok("密码修改成功，请重新登录"));
     }
 
     /**

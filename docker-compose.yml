@@ -81,6 +81,11 @@ services:
     volumes:
       - backup_data:/app/backups
       - log_data:/app/logs
+      # 安全修复/部署修复：frontend_dist 卷此前仅挂在 nginx（/usr/share/nginx/html:ro），
+      # 后端镜像的启动拷贝（static_build -> /app/static）落在容器本地层，从未写入共享卷
+      # ——nginx 拿到的永远是空卷（首次部署显示 nginx 默认页，升级后显示旧前端）。
+      # 将同一卷挂到 /app/static 后，启动拷贝真正落入共享卷，nginx 即可服务新构建。
+      - frontend_dist:/app/static
       # 前端构建产物不再通过命名卷共享：Docker 命名卷只在「首次创建」时从镜像
       # 复制内容，镜像升级后卷里仍是旧前端（后端已更新、页面还是老版本）——
       # 这是隐蔽的版本错配源。改为 nginx 直接从镜像内 /app/static 读取。

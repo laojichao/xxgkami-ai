@@ -47,6 +47,69 @@ public class DatabaseInitializer implements CommandLineRunner {
         }
     }
 
+    /**
+     * 字符列宽度幂等加宽：仅当当前 CHARACTER_MAXIMUM_LENGTH 小于目标宽度时执行 MODIFY。
+     * <p>通过 information_schema 先查后改，避免对已符合宽度的列重复执行 MODIFY
+     * （MySQL 会重建索引，白白增加启动耗时）。</p>
+     *
+     * @param table       表名（代码内常量）
+     * @param column      列名（代码内常量）
+     * @param definition  目标列定义（含类型与 NULL 约束）
+     * @param targetLen   目标字符宽度
+     */
+    private void widenColumnIfSmaller(String table, String column, String definition, int targetLen) {
+        try {
+            Object current = entityManager.createNativeQuery(
+                    "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
+                    + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND COLUMN_NAME = ?2")
+                    .setParameter(1, table)
+                    .setParameter(2, column)
+                    .getSingleResult();
+            int len = current instanceof Number ? ((Number) current).intValue() : -1;
+            if (len >= 0 && len < targetLen) {
+                entityManager.createNativeQuery(
+                        "ALTER TABLE " + table + " MODIFY COLUMN " + column + " " + definition)
+                        .executeUpdate();
+                log.info("Schema 迁移：{}.{} 已从 VARCHAR({}) 加宽至 VARCHAR({})", table, column, len, targetLen);
+            }
+        } catch (Exception e) {
+            log.warn("Schema 迁移 {}.{} 检查/加宽失败: {}", table, column, e.getMessage());
+        }
+    }
+
+    /**
+     * 枚举列幂等扩展：确保列定义包含目标枚举值。
+     * <p>MODIFY 会完整重写列定义，先比对 information_schema.COLUMN_TYPE 是否已含
+     * 目标值，避免重复执行。</p>
+     *
+     * @param table       表名（代码内常量）
+     * @param column      列名（代码内常量）
+     * @param targetEnum  完整目标枚举定义，如 enum('admin','user','system')
+     */
+    private void widenEnumColumn(String table, String column, String targetEnum) {
+        try {
+            Object current = entityManager.createNativeQuery(
+                    "SELECT COLUMN_TYPE FROM information_schema.COLUMNS "
+                    + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND COLUMN_NAME = ?2")
+                    .setParameter(1, table)
+                    .setParameter(2, column)
+                    .getSingleResult();
+            String type = current != null ? current.toString() : "";
+            if (!type.equals(targetEnum)) {
+                // 仅在目标值缺失时重写（当前可能是 enum('admin','user') 或完全不同定义）
+                String newValue = targetEnum.substring(targetEnum.lastIndexOf(',') + 1, targetEnum.length() - 2);
+                if (!type.contains("'" + newValue + "'")) {
+                    entityManager.createNativeQuery(
+                            "ALTER TABLE " + table + " MODIFY COLUMN " + column + " " + targetEnum)
+                            .executeUpdate();
+                    log.info("Schema 迁移：{}.{} 枚举已扩展为 {}", table, column, targetEnum);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Schema 迁移 {}.{} 检查/扩展失败: {}", table, column, e.getMessage());
+        }
+    }
+
     @PersistenceContext
     private EntityManager entityManager;
 
@@ -99,6 +162,20 @@ public class DatabaseInitializer implements CommandLineRunner {
         addColumnIfMissing("users", "refresh_rotated_at", "DATETIME NULL");
         addColumnIfMissing("admins", "previous_refresh_token", "VARCHAR(512) NULL");
         addColumnIfMissing("admins", "refresh_rotated_at", "DATETIME NULL");
+        // 默认管理员首登强制改密标记：公开文档中的默认凭据不能仅靠启动日志告警，
+        // 漏看即留下全网已知的管理员口令。置 1 后登录响应携带 mustChangePassword=true，
+        // 前端强制进入改密流程；管理员通过 /user/password 改密后由 UserService 清零
+        addColumnIfMissing("admins", "must_change_password", "TINYINT(1) NOT NULL DEFAULT 0");
+
+        // 历史列定义迁移（验证码哈希化 + 订单发货 system 创建者引入）：
+        // 两处均只改实体 columnDefinition，ddl-auto=update 不会改写已存在的列定义，
+        // 存量库在运行期必然炸：
+        //   1) verification_codes.code 列历史上为 VARCHAR(20)，验证码 SHA-256 哈希为
+        //      64 字符——写入即 Data too long（500），注册/重置密码全部失败
+        //   2) cards.creator_type 历史列为 enum('admin','user')，订单发货卡密写入
+        //      creatorType='system'——插入即 Data truncation，支付回调发货全失败
+        widenColumnIfSmaller("verification_codes", "code", "VARCHAR(64) NOT NULL", 64);
+        widenEnumColumn("cards", "creator_type", "enum('admin','user','system')");
 
         // Ensure admin password is BCrypt encrypted
         // 安全修复：检测到明文密码时拒绝自动迁移，要求管理员通过重置流程设置 BCrypt 密码
@@ -127,14 +204,16 @@ public class DatabaseInitializer implements CommandLineRunner {
             }
         } catch (jakarta.persistence.NoResultException e) {
             // admins 表无 admin 记录（全新安装）：创建默认管理员，与 README 声明的默认账号一致。
-            // 默认密码为公开文档值，仅用于首次登录，启动日志明确提示立即修改
+            // 默认密码为公开文档值：除启动日志告警外，必须置 must_change_password=1 强制
+            // 首次登录改密（前端依据登录响应的 mustChangePassword 字段拦截进入改密页），
+            // 防止运维漏看日志、公开凭据长期留在互联网可达的管理后台。
             try {
                 entityManager.createNativeQuery(
-                    "INSERT INTO admins (username, password, email, totp_enabled, failed_login_attempts, create_time) VALUES " +
-                    "('admin', :bcrypt, NULL, FALSE, 0, NOW())")
+                    "INSERT INTO admins (username, password, email, totp_enabled, failed_login_attempts, must_change_password, create_time) VALUES " +
+                    "('admin', :bcrypt, NULL, FALSE, 0, TRUE, NOW())")
                     .setParameter("bcrypt", passwordUtil.encode(DEFAULT_ADMIN_PASSWORD))
                     .executeUpdate();
-                log.warn("已创建默认管理员 admin（默认密码 admin123），请立即登录并修改密码！");
+                log.warn("已创建默认管理员 admin（默认密码 admin123），首次登录将强制要求修改密码！");
             } catch (Exception insertEx) {
                 log.error("默认管理员创建失败，请手动插入 BCrypt 密码的管理员记录: {}", insertEx.getMessage());
             }

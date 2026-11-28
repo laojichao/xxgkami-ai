@@ -61,6 +61,14 @@ public class Admin {
     @Column(name = "totp_enabled")
     private Boolean totpEnabled = false; // 是否启用TOTP双因素认证
 
+    /**
+     * 首登强制改密标记：默认管理员（公开文档凭据）创建时置 1，
+     * 登录响应携带 mustChangePassword=true 由前端强制进入改密流程；
+     * 管理员修改密码后由 UserService.changePassword 清零。
+     */
+    @Column(name = "must_change_password", nullable = false)
+    private Boolean mustChangePassword = false;
+
     @Column(length = 100)
     private String email; // 管理员邮箱
 

@@ -1,7 +1,6 @@
 package com.xxgkami.shared.api
 
 import kotlinx.serialization.json.Json
-import io.ktor.http.URL
 import io.ktor.http.Url
 
 /**
@@ -34,7 +33,7 @@ object ApiProvider {
         require(url.isNotBlank()) { "API base URL must not be blank" }
         // 使用 Ktor URL 严格解析主机名，避免 contains 绕过（如 "https://evil.com/localhost"）
         val parsed: Url = try {
-            URL(url)
+            Url(url)
         } catch (e: Exception) {
             throw IllegalArgumentException("Invalid API base URL: $url", e)
         }

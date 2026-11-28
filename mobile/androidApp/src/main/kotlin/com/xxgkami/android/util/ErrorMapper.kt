@@ -2,8 +2,6 @@ package com.xxgkami.android.util
 
 import android.util.Log
 import com.xxgkami.shared.api.ApiHttpException
-import io.ktor.client.plugins.ClientRequestException
-import io.ktor.client.statement.bodyAsText
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -39,7 +37,6 @@ object ErrorMapper {
             // 避免对已消费的 response 二次 bodyAsText()（会抛 DoubleReceiveException
             // 并吞掉后端业务错误文案）
             is ApiHttpException -> mapApiHttpException(e.statusCode, e.bodyText)
-            is ClientRequestException -> mapClientRequestException(e)
             is java.io.IOException -> "网络异常，请检查网络连接"
             else -> {
                 Log.e("ErrorMapper", "Unhandled exception: ${e.javaClass.simpleName}: ${e.message}")
@@ -61,24 +58,7 @@ object ErrorMapper {
         return defaultMessageForStatus(statusCode)
     }
 
-    /**
-     * 解析 ClientRequestException，尝试从响应体提取服务端返回的 message 字段。
-     * 若解析失败，则根据 HTTP 状态码给出默认提示。
-     */
-    private fun mapClientRequestException(e: ClientRequestException): String {
-        // 先尝试从响应体解析服务端返回的 message 字段
-        val serverMessage = try {
-            val bodyText = e.response.bodyAsText()
-            val parsed = json.parseToJsonElement(bodyText).jsonObject
-            parsed["message"]?.jsonPrimitive?.content
-        } catch (_: Exception) {
-            null
-        }
-        if (!serverMessage.isNullOrBlank()) return serverMessage
-
-        // 解析失败时，根据 HTTP 状态码给出默认提示
-        return defaultMessageForStatus(e.response.status.value)
-    }
+    
 
     /** 按 HTTP 状态码返回默认中文提示 */
     private fun defaultMessageForStatus(statusCode: Int): String = when (statusCode) {

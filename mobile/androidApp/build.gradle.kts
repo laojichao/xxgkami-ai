@@ -36,6 +36,16 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // 安全修复：release 构建若未显式指定 -PapiBaseUrl，会静默沿用模拟器地址
+            // 10.0.2.2（且属于明文 HTTP 白名单放行范围）——真机上所有请求必然失败，
+            // 运维却只会看到"无法连接"。改为 fail-fast：release 构建必须提供生产地址。
+            val releaseApiBaseUrl = project.findProperty("apiBaseUrl") as String?
+            if (releaseApiBaseUrl.isNullOrBlank() || releaseApiBaseUrl.startsWith("http://10.0.2.2")
+                    || releaseApiBaseUrl.startsWith("http://localhost") || releaseApiBaseUrl.startsWith("http://127.0.0.1")) {
+                throw GradleException(
+                    "release 构建必须提供生产 API 地址：./gradlew assembleRelease -PapiBaseUrl=https://your-domain/api/ " +
+                    "（禁止 localhost/10.0.2.2/127.0.0.1 等明文回环地址）")
+            }
         }
     }
     compileOptions {

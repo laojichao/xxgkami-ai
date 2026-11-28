@@ -377,6 +377,16 @@ export const authApi = {
    */
   async getOAuthState() {
     return await apiRequest('/auth/oauth/state');
+  },
+
+  /**
+   * 管理员修改自己的密码（首登强制改密流程使用）。
+   */
+  async changeAdminPassword(oldPassword, newPassword) {
+    return await apiRequest('/auth/admin/password', {
+      method: 'POST',
+      body: JSON.stringify({ oldPassword, newPassword })
+    });
   }
 };
 

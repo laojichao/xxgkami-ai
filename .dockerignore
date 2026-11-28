@@ -12,3 +12,13 @@ backend/target/
 mobile/.gradle/
 mobile/build/
 mobile/androidApp/build/
+
+# 安全修复：build context 会被完整上传到 Docker daemon——SSL 私钥绝不能进入
+# （docker-compose.prod.yml 将证书放在 ./nginx/ssl/，而 compose 构建上下文为 .）
+nginx/
+nginx/ssl/
+**/*.pem
+**/*.key
+**/*.crt
+# 移动端/桌面端源码不参与镜像构建，排除以缩小上下文
+mobile/

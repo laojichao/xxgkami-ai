@@ -247,7 +247,9 @@ const handleOAuthCallback = async () => {
         }
         localStorage.setItem('userInfo', JSON.stringify(minimalInfo))
         // 按实际角色进入对应页面：管理员经 OAuth 登录应进入管理端，而非固定用户页
-        currentPage.value = res.data.role === 'admin' ? 'admin' : 'user'
+        // 与 handleLoginSuccess 对齐：admin 进仪表盘。历史缺陷：此处曾置为 'admin'，
+        // 但模板 v-if 链无 'admin' 页面键，OAuth 登录的管理员会渲染空白页
+        currentPage.value = res.data.role === 'admin' ? 'dashboard' : 'user'
       } else {
           logger.error('OAuth login failed:', res);
           handleLogout();

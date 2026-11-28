@@ -159,6 +159,9 @@ public class AuthService {
         userInfo.put("createTime", admin.getCreateTime());
         // 前端 TOTP 管理入口依赖此字段判断"配置"还是"禁用"状态
         userInfo.put("totpEnabled", Boolean.TRUE.equals(admin.getTotpEnabled()));
+        // 首登强制改密：默认管理员（公开文档凭据）首次登录时置位，
+        // 前端据此拦截进入改密流程，防止公开凭据长期有效
+        userInfo.put("mustChangePassword", Boolean.TRUE.equals(admin.getMustChangePassword()));
 
         return LoginResponse.builder().token(accessToken).refreshToken(refreshToken).userInfo(userInfo).build();
     }
