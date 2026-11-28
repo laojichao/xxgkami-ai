@@ -64,6 +64,12 @@ services:
       MAIL_STARTTLS_ENABLE: ${MAIL_STARTTLS_ENABLE:-false}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost}
       RATE_LIMIT_TRUSTED_PROXIES: ${RATE_LIMIT_TRUSTED_PROXIES:-172.20.0.3,127.0.0.1}
+      # TOTP 独立加密密钥（可选）：配置后与 JWT 密钥解耦，轮换 JWT_SECRET 不影响 TOTP
+      TOTP_ENCRYPTION_KEY: ${TOTP_ENCRYPTION_KEY:-}
+      # OAuth 注册令牌验签密钥（与 OAuth 网关共享；未配置时 register-bind 拒绝全部请求）
+      OAUTH_REGISTER_TOKEN_SECRET: ${OAUTH_REGISTER_TOKEN_SECRET:-}
+      # 支付回调 IP 白名单（逗号分隔网关出口 IP；空 = 仅依赖验签）
+      PAYMENT_CALLBACK_IP_WHITELIST: ${PAYMENT_CALLBACK_IP_WHITELIST:-}
       # 备份目录（容器内相对工作目录 /app），与 backup_data 卷挂载点对应
       BACKUP_DIR: ${BACKUP_DIR:-backups}
       APP_VERSION: ${APP_VERSION:-1.0.2}

@@ -50,10 +50,25 @@ public class AuthService {
     /** 用户名字符白名单：字母/数字/下划线/连字符/中文 */
     private static final String USERNAME_PATTERN = "^[A-Za-z0-9_\\-\\u4e00-\\u9fa5]{3,50}$";
 
+    /**
+     * OAuth 注册令牌的共享签名密钥（环境变量 OAUTH_REGISTER_TOKEN_SECRET）。
+     * <p>由 OAuth 网关与后端共享：网关以 HMAC-SHA256(密钥, username + "|" + nonce)
+     * 签发 "nonce.signature" 形式的 registerToken，后端验签确认令牌确由网关签发。
+     * 未配置时 fail-closed：所有 /auth/register-bind 请求被拒绝（此前该接口
+     * 对 registerToken 仅校验非空，任何匿名请求可绕过邮箱验证直接建号）。</p>
+     */
+    @org.springframework.beans.factory.annotation.Value("${oauth.register-token-secret:}")
+    private String oauthRegisterTokenSecret;
+
+    /** OAuth 注册令牌有效期（分钟）：nonce 创建时间早于此期限的令牌拒绝 */
+    private static final int OAUTH_REGISTER_TOKEN_TTL_MINUTES = 10;
+
     private final AdminRepository adminRepository;
     private final UserRepository userRepository;
     private final VerificationCodeRepository verificationCodeRepository;
     private final BindTokenRepository bindTokenRepository;
+    /** OAuth state 仓库：register-bind 注册令牌的 nonce 一次性消费（唯一约束） */
+    private final OAuthStateRepository oauthStateRepository;
     private final JwtUtil jwtUtil;
     private final PasswordUtil passwordUtil;
     private final EmailService emailService;
@@ -67,6 +82,7 @@ public class AuthService {
     public AuthService(AdminRepository adminRepository, UserRepository userRepository,
                        VerificationCodeRepository verificationCodeRepository,
                        BindTokenRepository bindTokenRepository,
+                       OAuthStateRepository oauthStateRepository,
                        JwtUtil jwtUtil, PasswordUtil passwordUtil, EmailService emailService,
                        TotpService totpService, JwtRequestFilter jwtRequestFilter,
                        SettingsService settingsService,
@@ -75,6 +91,7 @@ public class AuthService {
         this.userRepository = userRepository;
         this.verificationCodeRepository = verificationCodeRepository;
         this.bindTokenRepository = bindTokenRepository;
+        this.oauthStateRepository = oauthStateRepository;
         this.jwtUtil = jwtUtil;
         this.passwordUtil = passwordUtil;
         this.emailService = emailService;
@@ -296,17 +313,17 @@ public class AuthService {
     /**
      * 第三方 OAuth 登录后完善账号信息（注册绑定）。
      * <p>与普通注册的区别：邮箱为可选（第三方网关已完成身份验证），无需邮箱验证码；
-     * 必须携带 OAuth 网关回调下发的一次性 registerToken。</p>
+     * 必须携带 OAuth 网关签发的 HMAC 签名 registerToken（一次性、10 分钟有效）。</p>
+     * <p>安全修复：此前仅校验 token 非空——/auth/register-bind 为 permitAll 接口，
+     * 任何匿名请求携带任意字符串即可绕过邮箱验证建号。现要求
+     * OAUTH_REGISTER_TOKEN_SECRET 验签 + nonce 一次性消费；密钥未配置时
+     * fail-closed 拒绝全部请求。</p>
      *
      * @param request 注册绑定请求（username/password/email/registerToken）
      */
     @Transactional
     public void registerBind(RegisterBindRequest request) {
-        // registerToken 由第三方 OAuth 网关在回调中下发给前端，后端无签发记录，
-        // 无法独立验证真伪，此处仅要求非空以区分注册入口；账号安全由密码强度兜底
-        if (request.getRegisterToken() == null || request.getRegisterToken().isBlank()) {
-            throw new BusinessException("缺少注册令牌，请从第三方登录入口重新进入");
-        }
+        verifyRegisterToken(request.getRegisterToken(), request.getUsername());
         validateNewUsername(request.getUsername());
         if (userRepository.existsByUsername(request.getUsername())) {
             throw new BusinessException("注册信息有误，请检查后重试");
@@ -329,6 +346,88 @@ public class AuthService {
         user.setCreateTime(LocalDateTime.now());
         user.setUpdateTime(LocalDateTime.now());
         saveUserHandlingConflicts(user);
+    }
+
+    /**
+     * 验证 OAuth 注册令牌：HMAC 验签 + 时间戳有效期 + nonce 一次性消费。
+     * <p>令牌格式为 {@code timestamp.nonce.signature}（毫秒时间戳、UUID nonce、
+     * hex 签名），其中 signature =
+     * hex( HmacSHA256( OAUTH_REGISTER_TOKEN_SECRET, username + "|" + timestamp + "|" + nonce ) )。
+     * 由 OAuth 网关在回调跳转前签发。一次性消费：验证通过后将 nonce 插入
+     * oauth_states（state 列唯一约束），REQUIRES_NEW 独立事务立即提交——
+     * 并发重放时第二次插入触发唯一约束冲突被拒绝；若沿用外层事务，注册后续
+     * 步骤失败回滚时插入被一并回滚，令牌将可重复使用。</p>
+     * <p>fail-closed：OAUTH_REGISTER_TOKEN_SECRET 未配置时拒绝全部注册绑定请求。</p>
+     *
+     * @param registerToken 网关签发的 "timestamp.nonce.signature" 令牌
+     * @param username      本次注册的用户名（签名材料之一，防止令牌跨用户重放）
+     */
+    private void verifyRegisterToken(String registerToken, String username) {
+        if (oauthRegisterTokenSecret == null || oauthRegisterTokenSecret.isBlank()) {
+            log.warn("register-bind 被拒绝：OAUTH_REGISTER_TOKEN_SECRET 未配置（fail-closed）");
+            throw new BusinessException("注册令牌验证未启用，请联系管理员配置 OAUTH_REGISTER_TOKEN_SECRET");
+        }
+        if (registerToken == null || registerToken.isBlank()) {
+            throw new BusinessException("缺少注册令牌，请从第三方登录入口重新进入");
+        }
+        String[] parts = registerToken.split("\\.");
+        if (parts.length != 3) {
+            throw new BusinessException("注册令牌格式无效");
+        }
+        String timestampStr = parts[0];
+        String nonce = parts[1];
+        String signature = parts[2];
+        // 格式约束：时间戳为纯数字，nonce 为 UUID（36 字符），防止超长/畸形输入进入后续处理
+        if (!timestampStr.matches("\\d{1,13}") || nonce.length() != 36
+                || !nonce.matches("[0-9a-fA-F-]{36}")) {
+            throw new BusinessException("注册令牌格式无效");
+        }
+        long issuedAt;
+        try {
+            issuedAt = Long.parseLong(timestampStr);
+        } catch (NumberFormatException e) {
+            throw new BusinessException("注册令牌格式无效");
+        }
+
+        // 有效期：签发后 10 分钟内有效；拒绝明显未来时间戳（容忍 2 分钟时钟偏差）
+        long now = System.currentTimeMillis();
+        long ttlMs = OAUTH_REGISTER_TOKEN_TTL_MINUTES * 60_000L;
+        if (issuedAt > now + 120_000L || now - issuedAt > ttlMs) {
+            throw new BusinessException("注册令牌已过期，请从第三方登录入口重新进入");
+        }
+
+        // 验签（常量时间比较）：签名材料绑定 username，令牌不可跨用户重放
+        String expected;
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(
+                    oauthRegisterTokenSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] sig = mac.doFinal((username + "|" + timestampStr + "|" + nonce)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(sig.length * 2);
+            for (byte b : sig) sb.append(String.format("%02x", b));
+            expected = sb.toString();
+        } catch (Exception e) {
+            throw new BusinessException("注册令牌验证失败");
+        }
+        if (!MessageDigest.isEqual(
+                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                signature.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            log.warn("register-bind 注册令牌验签失败 username={}", username);
+            throw new BusinessException("注册令牌无效，请从第三方登录入口重新进入");
+        }
+
+        // nonce 一次性消费：插入 oauth_states 依赖 state 唯一约束。
+        // REQUIRES_NEW 独立事务立即提交（见方法 Javadoc 的 TOCTOU 说明）。
+        OAuthState consumed = new OAuthState();
+        consumed.setState(nonce);
+        consumed.setExpireTime(LocalDateTime.now().plusMinutes(OAUTH_REGISTER_TOKEN_TTL_MINUTES));
+        try {
+            transactionTemplate.executeWithoutResult(status ->
+                    oauthStateRepository.save(consumed));
+        } catch (org.springframework.dao.DataIntegrityViolationException e) {
+            throw new BusinessException("注册令牌已使用，请从第三方登录入口重新进入");
+        }
     }
 
     /**

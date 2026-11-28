@@ -520,6 +520,18 @@ const previewData = computed(() => {
   return processExportData(src.slice(0, 5))
 })
 
+/**
+ * 中和 Excel/CSV 公式注入（OWASP CSV Injection）。
+ * 机器码、IP 等导出列包含客户端可控数据：以 = + - @ 开头（或前导制表符/回车）的
+ * 单元格会被 Excel/WPS 当作公式执行，攻击者可通过伪造机器码（如 =HYPERLINK(...)）
+ * 在管理员打开导出文件时触发。标准缓解：危险前缀前补单引号，强制按文本处理。
+ * 仅处理字符串类型，保持 id 等数值列的数字单元格类型不变。
+ */
+const sanitizeFormulaInjection = (value) => {
+  if (typeof value !== 'string') return value
+  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value
+}
+
 /** 执行导出（生成Excel/CSV文件并下载） */
 const exportData = async () => {
   if (selectedColumns.value.length === 0) return
@@ -533,7 +545,12 @@ const exportData = async () => {
   exporting.value = true
   try {
     const XLSX = await import('xlsx')
-    const dataToExport = processExportData(allData)
+    // 导出前对全列做公式注入中和：card_key/机器码等列含客户端可控数据
+    const dataToExport = processExportData(allData).map(row => {
+      const safe = {}
+      for (const [k, v] of Object.entries(row)) safe[k] = sanitizeFormulaInjection(v)
+      return safe
+    })
 
     const wb = XLSX.utils.book_new()
     const header = selectedColumns.value.map(key => getColumnLabel(key))

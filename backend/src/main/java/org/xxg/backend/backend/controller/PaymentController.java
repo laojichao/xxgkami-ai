@@ -1,5 +1,6 @@
 package org.xxg.backend.backend.controller;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -9,7 +10,11 @@ import org.xxg.backend.backend.exception.BusinessException;
 import org.xxg.backend.backend.mapper.UserRepository;
 import org.xxg.backend.backend.service.OrderService;
 import org.xxg.backend.backend.service.PaymentService;
+import org.xxg.backend.backend.util.ClientIpResolver;
+import java.util.Arrays;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * 支付接口
@@ -22,11 +27,23 @@ public class PaymentController {
     private final PaymentService paymentService;
     private final OrderService orderService;
     private final UserRepository userRepository;
+    private final ClientIpResolver clientIpResolver;
 
-    public PaymentController(PaymentService paymentService, OrderService orderService, UserRepository userRepository) {
+    /**
+     * 支付回调 IP 白名单（环境变量 PAYMENT_CALLBACK_IP_WHITELIST，逗号分隔）。
+     * <p>实现 {@link PaymentService#handlePaymentCallback} Javadoc 中声明的纵深防御：
+     * MD5 验签之外再限制回调来源 IP（易支付网关出口 IP）。空配置（默认）时
+     * 不启用白名单，仅依赖签名校验——避免未配置网关 IP 的存量部署升级后回调全挂。</p>
+     */
+    @Value("${payment.callback-ip-whitelist:}")
+    private String callbackIpWhitelist;
+
+    public PaymentController(PaymentService paymentService, OrderService orderService,
+                             UserRepository userRepository, ClientIpResolver clientIpResolver) {
         this.paymentService = paymentService;
         this.orderService = orderService;
         this.userRepository = userRepository;
+        this.clientIpResolver = clientIpResolver;
     }
 
     /**
@@ -80,14 +97,36 @@ public class PaymentController {
     /**
      * 支付回调通知（由支付平台主动调用）
      * <p>POST /payment/notify</p>
-     * <p>权限：公开访问（支付平台回调，通过签名验证安全性）</p>
-     * <p>接收支付平台的异步通知，验证签名后更新订单状态。</p>
+     * <p>权限：公开访问（支付平台回调，通过签名验证 + 可选 IP 白名单保证安全性）</p>
+     * <p>接收支付平台的异步通知，验证签名后更新订单状态。
+     * 配置了 PAYMENT_CALLBACK_IP_WHITELIST 时，先校验来源 IP（可信代理感知），
+     * 白名单外的请求直接拒绝——纵深防御：伪造回调需同时满足 IP 与 MD5 签名两道关卡。</p>
      * @param params 支付平台传入的回调参数
      * @return 处理结果字符串
      */
     @PostMapping("/notify")
-    public String notify(@RequestParam Map<String, String> params) {
+    public String notify(@RequestParam Map<String, String> params, jakarta.servlet.http.HttpServletRequest request) {
+        Set<String> whitelist = parseWhitelist(callbackIpWhitelist);
+        if (!whitelist.isEmpty()) {
+            String clientIp = clientIpResolver.resolveClientIp(request);
+            if (!whitelist.contains(clientIp)) {
+                org.slf4j.LoggerFactory.getLogger(PaymentController.class)
+                        .warn("[支付回调] 拒绝白名单外来源 IP: {}", clientIp);
+                return "fail";
+            }
+        }
         return paymentService.handlePaymentCallback(params);
+    }
+
+    /** 解析白名单配置为去空白集合（空配置返回空集合 = 不启用） */
+    private Set<String> parseWhitelist(String config) {
+        if (config == null || config.isBlank()) {
+            return java.util.Collections.emptySet();
+        }
+        return Arrays.stream(config.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toSet());
     }
 
     /**

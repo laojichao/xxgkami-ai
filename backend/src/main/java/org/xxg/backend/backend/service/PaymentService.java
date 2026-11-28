@@ -98,10 +98,10 @@ public class PaymentService {
     /**
      * 处理易支付异步回调通知
      * 验证签名并完成订单状态更新，包含幂等性保护和卡密生成
-     * <p><b>安全提示：</b>支付回调接口应在 nginx/反向代理层配置 IP 白名单，
-     * 仅允许支付网关的 IP 访问 /payment/notify，防止伪造回调。
-     * 可选：通过环境变量 PAYMENT_CALLBACK_IP_WHITELIST 配置允许的 IP 列表（逗号分隔），
-     * 在代码中通过 request.getRemoteAddr() 校验。</p>
+     * <p><b>安全提示：</b>除 MD5 验签外，可通过环境变量 PAYMENT_CALLBACK_IP_WHITELIST
+     * 配置支付网关出口 IP 白名单（逗号分隔），由 PaymentController.notify 在进入本方法前
+     * 校验（可信代理感知解析），实现验签 + IP 双重纵深防御。nginx 层亦可配置
+     * allow/deny 规则仅放行网关 IP 访问 /payment/notify。</p>
      * @param params 回调参数
      * @return "success"表示处理成功，"fail"表示处理失败
      */

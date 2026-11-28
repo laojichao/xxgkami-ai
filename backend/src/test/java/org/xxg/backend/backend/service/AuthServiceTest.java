@@ -55,6 +55,8 @@ class AuthServiceTest {
     @Mock
     private SettingsService settingsService;
     @Mock
+    private org.xxg.backend.backend.mapper.OAuthStateRepository oauthStateRepository;
+    @Mock
     private org.springframework.transaction.PlatformTransactionManager transactionManager;
 
     @InjectMocks
