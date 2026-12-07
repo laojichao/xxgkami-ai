@@ -28,6 +28,13 @@ import java.security.MessageDigest;
 public class CardService {
 
     private static final Logger log = LoggerFactory.getLogger(CardService.class);
+
+    /** M11：单卡自助解绑次数上限（管理员解绑会重置计数，作为超限后的救济通道） */
+    private static final int MAX_SELF_UNBIND_COUNT = 3;
+
+    /** M3：是否强制要求 /cards/verify 携带 API 密钥明文（默认 false 兼容存量第三方调用方） */
+    @org.springframework.beans.factory.annotation.Value("${api.key-auth-required:false}")
+    private boolean apiKeyAuthRequired;
     private final CardRepository cardRepository;
     private final CardCipherRepository cardCipherRepository;
     private final CardStatusRepository cardStatusRepository;
@@ -113,9 +120,9 @@ public class CardService {
             CardStatus status = new CardStatus();
             status.setCardHash(cardHash);
             status.setIsValid(true);
-            if ("time".equals(cardType) && days != null) {
-                status.setExpireTime(LocalDateTime.now().plusDays(days));
-            }
+            // H3 修复：时长卡到期采用「激活起算」——不再在生成时刻固定 expireTime，
+            // 由 finalizeCardUsage 在首次验证（status 0→1）时写入 now+duration。
+            // 修复库存卡售出即过期、延迟激活时长缩水；存量卡保留原 expireTime 不回溯。
             if ("count".equals(cardType) && totalCount != null) {
                 status.setTotalCount(totalCount);
                 status.setRemainCount(totalCount);
@@ -138,17 +145,19 @@ public class CardService {
             card.setApiKeyId(apiKeyId);
             if (verifyMethod != null) {
                 try {
-                    card.setVerifyMethod(Card.VerifyMethod.valueOf(verifyMethod));
+                    Card.VerifyMethod method = Card.VerifyMethod.valueOf(verifyMethod);
+                    // L10：系统仅提供 POST 验证接口，get 方式无法兑现，入口拦截
+                    if (method == Card.VerifyMethod.get) {
+                        throw new BusinessException("暂不支持 GET 验证方式，请选择 web 或 post");
+                    }
+                    card.setVerifyMethod(method);
                 } catch (IllegalArgumentException e) {
                     throw new BusinessException("无效的验证方式: " + verifyMethod);
                 }
             }
             card.setEncryptionType("advanced");
-            // 同步写入过期时间：管理后台的剩余时间列直接读取 Card.expireTime，
-            // 此前仅写入 CardStatus.expireTime，导致该列始终显示「未激活」。
-            if (type == Card.CardType.time && days != null) {
-                card.setExpireTime(LocalDateTime.now().plusDays(days));
-            }
+            // H3：Card.expireTime 激活前保持 null（管理后台显示「未激活」），
+            // 首次验证激活时由 finalizeCardUsage 同步写入 Card 与 CardStatus 的到期时间。
 
             return cardRepository.save(card);
         } catch (BusinessException e) {
@@ -228,9 +237,7 @@ public class CardService {
                 CardStatus status = new CardStatus();
                 status.setCardHash(encryptedKey);
                 status.setIsValid(true);
-                if ("time".equals(cardType) && days != null) {
-                    status.setExpireTime(LocalDateTime.now().plusDays(days));
-                }
+                // H3：时长卡 expireTime 由首次验证激活时写入（激活起算），不在生成时固定
                 if ("count".equals(cardType) && totalCount != null) {
                     status.setTotalCount(totalCount);
                     status.setRemainCount(totalCount);
@@ -252,7 +259,12 @@ public class CardService {
                 card.setApiKeyId(apiKeyId);
                 if (verifyMethod != null) {
                     try {
-                        card.setVerifyMethod(Card.VerifyMethod.valueOf(verifyMethod));
+                        Card.VerifyMethod method = Card.VerifyMethod.valueOf(verifyMethod);
+                        // L10：系统仅提供 POST 验证接口，get 方式无法兑现，入口拦截
+                        if (method == Card.VerifyMethod.get) {
+                            throw new BusinessException("暂不支持 GET 验证方式，请选择 web 或 post");
+                        }
+                        card.setVerifyMethod(method);
                     } catch (IllegalArgumentException e) {
                         throw new BusinessException("无效的验证方式: " + verifyMethod);
                     }
@@ -264,10 +276,7 @@ public class CardService {
                 if (allowReverify != null) card.setAllowReverify(allowReverify);
                 if (stackTimeIfSameMachine != null) card.setStackTimeIfSameMachine(stackTimeIfSameMachine);
                 if (allowSelfUnbind != null) card.setAllowSelfUnbind(allowSelfUnbind);
-                // 同步写入过期时间，与管理后台展示保持一致
-                if (type == Card.CardType.time && days != null) {
-                    card.setExpireTime(LocalDateTime.now().plusDays(days));
-                }
+                // H3：Card.expireTime 激活前保持 null，首次验证激活时同步写入
                 cards.add(card);
             } catch (BusinessException e) {
                 // 业务异常直接透传（如"无效的验证方式: xxx"），
@@ -313,7 +322,28 @@ public class CardService {
      */
     @Transactional
     public Map<String, Object> verifyCard(String cardKey, String machineCode, Integer apiKeyId, String clientIp) {
+        return verifyCard(cardKey, machineCode, apiKeyId, clientIp, null);
+    }
+
+    /**
+     * 验证卡密（支持 API 密钥明文鉴权，M3）。
+     * <p>apiKeyId 非空时：携带 apiKey 明文则常量时间比对密钥值、校验启用状态并
+     * 原子递增使用次数；未携带时按 api.key-auth-required 开关决定是否拒绝
+     * （默认 false 兼容存量第三方调用方，生产对接完成后建议开启）。
+     * 无论是否携带密钥，禁用密钥与 requireMachineCode 策略均生效。</p>
+     */
+    @Transactional
+    public Map<String, Object> verifyCard(String cardKey, String machineCode, Integer apiKeyId,
+                                          String clientIp, String apiKeyValue) {
         Map<String, Object> result = new HashMap<>();
+
+        // 0. API 密钥鉴权（M3：此前密钥值从不校验，禁用密钥无法阻断调用）
+        if (apiKeyId != null) {
+            String keyError = validateApiKeyForVerify(apiKeyId, apiKeyValue, machineCode);
+            if (keyError != null) {
+                return buildErrorResponse(keyError, 403);
+            }
+        }
 
         // 1. 查询卡密（悲观锁）
         Card card = cardRepository.findByCardKeyForUpdate(cardKey).orElse(null);
@@ -321,9 +351,10 @@ public class CardService {
             return buildErrorResponse("卡密无效", 400);
         }
 
-        // 2. 校验 CardStatus 有效性
-        CardStatus cardStatus = cardStatusRepository.findByCardHashForUpdate(card.getEncryptedKey()).orElse(null);
-        if (cardStatus != null && !Boolean.TRUE.equals(cardStatus.getIsValid())) {
+        // 2. 校验 CardStatus 有效性（V3：历史数据缺状态行时按主表兜底重建，
+        // 不再让次数卡永久报"次数已用尽"、编辑同步静默跳过）
+        CardStatus cardStatus = resolveOrCreateCardStatus(card);
+        if (!Boolean.TRUE.equals(cardStatus.getIsValid())) {
             return buildErrorResponse("卡密无效", 400);
         }
 
@@ -333,8 +364,12 @@ public class CardService {
             return buildErrorResponse(cipherError, 400);
         }
 
-        // 4. 校验是否允许重复验证（allowReverify=false 且卡密已使用时拒绝）
-        if (Boolean.FALSE.equals(card.getAllowReverify()) && card.getStatus() == 1) {
+        // 4. 校验是否允许重复验证。
+        // H4 修复：该开关仅对时长卡生效——次数卡以剩余次数为准。
+        // 此前校验先于卡类型分支，allowReverify=false 的次数卡首次验证后
+        // 剩余次数全部作废，与自助解绑组合形成"解绑即废卡"。
+        if (card.getCardType() == Card.CardType.time
+                && Boolean.FALSE.equals(card.getAllowReverify()) && card.getStatus() == 1) {
             return buildErrorResponse("此卡密不允许重复验证", 403);
         }
 
@@ -346,6 +381,21 @@ public class CardService {
 
         // 6. 按卡密类型验证
         if (card.getCardType() == Card.CardType.time) {
+            // M8：同机续期——开启叠加开关的未使用时长卡，遇到同机器码的生效时长卡时
+            // 把时长叠加到目标卡并标记本卡已合并；无目标卡则退化为正常激活
+            if (Boolean.TRUE.equals(card.getStackTimeIfSameMachine()) && card.getStatus() == 0
+                    && machineCode != null && !machineCode.isEmpty()
+                    && card.getDuration() != null && card.getDuration() > 0) {
+                Card mergeTarget = findActiveTimeCardOnMachine(machineCode, card.getId());
+                if (mergeTarget != null) {
+                    mergeTimeCard(card, mergeTarget, machineCode, clientIp, cardStatus, result);
+                    result.put("success", true);
+                    result.put("message", "验证成功，时长已叠加到现有授权");
+                    result.put("statusCode", 200);
+                    triggerWebhookAfterCommit(apiKeyId, card);
+                    return result;
+                }
+            }
             String timeError = verifyTimeCard(card, cardStatus, result);
             if (timeError != null) {
                 return buildErrorResponse(timeError, 400);
@@ -357,15 +407,21 @@ public class CardService {
             }
         }
 
-        // 7. 更新卡密使用状态并绑定机器码
-        finalizeCardUsage(card, machineCode, clientIp, cardStatus);
+        // 7. 更新卡密使用状态并绑定机器码（H3：时长卡首次激活在此写入 expireTime）
+        finalizeCardUsage(card, machineCode, clientIp, cardStatus, result);
 
         result.put("success", true);
         result.put("message", "验证成功");
         result.put("statusCode", 200);
 
-        // 8. 触发 Webhook：注册到事务提交后执行，避免事务回滚时向下游误报"卡密已激活"；
-        // 无事务同步上下文时（如单元测试直接调用）退化为立即触发
+        // 8. 触发 Webhook：注册到事务提交后执行，避免事务回滚时向下游误报"卡密已激活"
+        triggerWebhookAfterCommit(apiKeyId, card);
+
+        return result;
+    }
+
+    /** 注册 Webhook 到事务提交后执行；无事务同步上下文时（如单元测试直接调用）退化为立即触发 */
+    private void triggerWebhookAfterCommit(Integer apiKeyId, Card card) {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
@@ -376,8 +432,6 @@ public class CardService {
         } else {
             triggerWebhookSafely(apiKeyId, card);
         }
-
-        return result;
     }
 
     /**
@@ -444,6 +498,8 @@ public class CardService {
     private String verifyTimeCard(Card card, CardStatus cardStatus, Map<String, Object> result) {
         LocalDateTime expireTime = cardStatus != null && cardStatus.getExpireTime() != null
                 ? cardStatus.getExpireTime() : card.getExpireTime();
+        // H3：expireTime 为 null 表示尚未激活（激活起算），首次验证放行，
+        // 由 finalizeCardUsage 写入到期时间；存量已激活卡仍按原 expireTime 校验
         if (expireTime != null && expireTime.isBefore(LocalDateTime.now())) {
             return "卡密无效";
         }
@@ -457,11 +513,9 @@ public class CardService {
 
     /** 次数卡验证（悲观锁防并发），返回错误消息（无错误返回 null） */
     private String verifyCountCard(Card card, CardStatus cardStatus, Map<String, Object> result) {
+        // V3：cardStatus 已由 resolveOrCreateCardStatus 兜底重建，不再因缺行永久拒绝
         CardStatus lockedStatus = cardStatus;
-        if (lockedStatus == null) {
-            lockedStatus = cardStatusRepository.findByCardHashForUpdate(card.getEncryptedKey()).orElse(null);
-        }
-        if (lockedStatus == null || lockedStatus.getRemainCount() == null || lockedStatus.getRemainCount() <= 0) {
+        if (lockedStatus.getRemainCount() == null || lockedStatus.getRemainCount() <= 0) {
             return "次数已用尽";
         }
         lockedStatus.setRemainCount(lockedStatus.getRemainCount() - 1);
@@ -480,10 +534,25 @@ public class CardService {
      * @param machineCode 待绑定的机器码（可为 null，表示未提供）
      * @param clientIp    客户端 IP（可为 null，表示未提供）
      */
-    private void finalizeCardUsage(Card card, String machineCode, String clientIp, CardStatus cardStatus) {
+    private void finalizeCardUsage(Card card, String machineCode, String clientIp, CardStatus cardStatus,
+                                   Map<String, Object> result) {
         if (card.getStatus() == 0) {
             card.setStatus(1);
             card.setUseTime(LocalDateTime.now());
+            // H3 修复：时长卡「激活起算」——首次使用时写入到期时间 = now + duration（天），
+            // Card 与 CardStatus 同步。此前在生成/发货时刻固定，库存卡售出即过期、
+            // 延迟激活时长缩水。存量已激活卡不受影响。
+            if (card.getCardType() == Card.CardType.time && card.getDuration() != null && card.getDuration() > 0) {
+                LocalDateTime activatedExpire = LocalDateTime.now().plusDays(card.getDuration());
+                card.setExpireTime(activatedExpire);
+                if (cardStatus != null) {
+                    cardStatus.setExpireTime(activatedExpire);
+                }
+                if (result != null) {
+                    result.put("remaining_time", java.time.Duration.between(LocalDateTime.now(), activatedExpire).getSeconds());
+                    result.put("expire_time", activatedExpire.toString());
+                }
+            }
         }
         // 首次绑定时写入机器码；已绑定的卡密在校验阶段已确认一致，无需重复写入
         if ((card.getMachineCode() == null || card.getMachineCode().isEmpty())
@@ -501,6 +570,114 @@ public class CardService {
             cardStatusRepository.save(cardStatus);
         }
         cardRepository.save(card);
+    }
+
+    /**
+     * M3：验证入口的 API 密钥鉴权。携带密钥明文时常量时间比对、校验启用状态并
+     * 原子递增使用次数；requireMachineCode 的密钥强制要求机器码。
+     * @return 错误消息（通过返回 null）
+     */
+    private String validateApiKeyForVerify(Integer apiKeyId, String apiKeyValue, String machineCode) {
+        ApiKey apiKey = apiKeyRepository.findById(apiKeyId).orElse(null);
+        if (apiKey == null) {
+            return "API密钥不存在";
+        }
+        if (!Boolean.TRUE.equals(apiKey.getStatus())) {
+            return "API密钥已禁用";
+        }
+        if (apiKeyValue == null || apiKeyValue.isBlank()) {
+            if (apiKeyAuthRequired) {
+                return "缺少API密钥，请携带 apiKey 参数";
+            }
+        } else {
+            String stored = apiKey.getKeyValue();
+            if (stored == null || !MessageDigest.isEqual(
+                    stored.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    apiKeyValue.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                return "API密钥无效";
+            }
+            apiKeyRepository.incrementUseCount(apiKeyId, LocalDateTime.now());
+        }
+        if (Boolean.TRUE.equals(apiKey.getRequireMachineCode())
+                && (machineCode == null || machineCode.isBlank())) {
+            return "该API密钥要求提供机器码";
+        }
+        return null;
+    }
+
+    /**
+     * V3 修复：读取卡密状态行（悲观锁），缺失时按主表数据兜底重建。
+     * <p>历史缺陷/手工导入可能导致卡密缺少 card_status 行：此前次数卡验证
+     * 永久报"次数已用尽"，管理端编辑剩余次数因 ifPresent 静默跳过无法自愈。
+     * 现按 Card.remainingCount/totalCount/expireTime 重建并记录告警。</p>
+     */
+    private CardStatus resolveOrCreateCardStatus(Card card) {
+        return cardStatusRepository.findByCardHashForUpdate(card.getEncryptedKey())
+                .orElseGet(() -> {
+                    log.warn("卡密 {} 缺少 card_status 行，按主表数据兜底重建（历史数据修复）", card.getId());
+                    CardStatus rebuilt = new CardStatus();
+                    rebuilt.setCardHash(card.getEncryptedKey());
+                    rebuilt.setIsValid(card.getStatus() != null && card.getStatus() != 2);
+                    rebuilt.setTotalCount(card.getTotalCount());
+                    rebuilt.setRemainCount(card.getRemainingCount());
+                    rebuilt.setExpireTime(card.getExpireTime());
+                    return cardStatusRepository.save(rebuilt);
+                });
+    }
+
+    /**
+     * M8：查找同机器码上当前生效的时长卡（排除自身），作为续期叠加目标。
+     * <p>多张生效卡时取到期时间最晚的一张；无生效卡返回 null（新卡退化为正常激活）。</p>
+     */
+    private Card findActiveTimeCardOnMachine(String machineCode, Integer excludeCardId) {
+        LocalDateTime now = LocalDateTime.now();
+        return cardRepository.findByMachineCode(machineCode).stream()
+                .filter(c -> !c.getId().equals(excludeCardId))
+                .filter(c -> c.getCardType() == Card.CardType.time)
+                .filter(c -> c.getStatus() != null && c.getStatus() == 1)
+                .filter(c -> c.getExpireTime() != null && c.getExpireTime().isAfter(now))
+                .max(java.util.Comparator.comparing(Card::getExpireTime))
+                .orElse(null);
+    }
+
+    /**
+     * M8 修复：同机续期叠加——新卡时长累加到目标卡到期时间，
+     * 新卡标记为已使用且 mergedIntoCardId 指向目标。目标卡悲观锁读取，
+     * 与验证/管理端路径同锁域；锁定后复检目标仍生效，防止查询与加锁间隙状态变化。
+     */
+    private void mergeTimeCard(Card newCard, Card targetCandidate, String machineCode, String clientIp,
+                               CardStatus newCardStatus, Map<String, Object> result) {
+        Card target = cardRepository.findByIdForUpdate(targetCandidate.getId())
+                .orElseThrow(() -> new BusinessException("续期目标卡密不存在"));
+        if (target.getStatus() == null || target.getStatus() != 1
+                || target.getExpireTime() == null || target.getExpireTime().isBefore(LocalDateTime.now())) {
+            throw new BusinessException("续期目标卡密已失效，请重试");
+        }
+        LocalDateTime extended = target.getExpireTime().plusDays(newCard.getDuration());
+        target.setExpireTime(extended);
+        cardRepository.save(target);
+        cardStatusRepository.findByCardHashForUpdate(target.getEncryptedKey()).ifPresent(ts -> {
+            ts.setExpireTime(extended);
+            cardStatusRepository.save(ts);
+        });
+        newCard.setStatus(1);
+        newCard.setUseTime(LocalDateTime.now());
+        newCard.setMachineCode(machineCode);
+        newCard.setMergedIntoCardId(target.getId());
+        newCard.setExpireTime(extended);
+        if (clientIp != null && !clientIp.isBlank()) {
+            newCard.setIpAddress(clientIp.length() > 255 ? clientIp.substring(0, 255) : clientIp);
+        }
+        cardRepository.save(newCard);
+        if (newCardStatus != null) {
+            newCardStatus.setLastUseTime(LocalDateTime.now());
+            newCardStatus.setExpireTime(extended);
+            cardStatusRepository.save(newCardStatus);
+        }
+        result.put("merged", true);
+        result.put("merged_into_card_id", target.getId());
+        result.put("remaining_time", java.time.Duration.between(LocalDateTime.now(), extended).getSeconds());
+        result.put("expire_time", extended.toString());
     }
 
     /** 安全触发 Webhook（失败不阻塞主流程） */
@@ -576,11 +753,12 @@ public class CardService {
      */
     @Transactional
     public void disableCard(Integer cardId) {
-        Card card = cardRepository.findById(cardId)
+        // M6 修复：管理端写路径与验证路径同悲观锁，防止并发更新回滚刚写入的绑定/使用记录
+        Card card = cardRepository.findByIdForUpdate(cardId)
                 .orElseThrow(() -> new BusinessException("卡密不存在"));
         card.setStatus(2);
         cardRepository.save(card);
-        cardStatusRepository.findByCardHash(card.getEncryptedKey())
+        cardStatusRepository.findByCardHashForUpdate(card.getEncryptedKey())
                 .ifPresent(status -> {
                     status.setIsValid(false);
                     cardStatusRepository.save(status);
@@ -596,12 +774,13 @@ public class CardService {
      */
     @Transactional
     public void enableCard(Integer cardId) {
-        Card card = cardRepository.findById(cardId)
+        // M6 修复：与验证路径同悲观锁
+        Card card = cardRepository.findByIdForUpdate(cardId)
                 .orElseThrow(() -> new BusinessException("卡密不存在"));
         // 恢复到暂停前的状态：有使用记录则恢复为已使用，否则恢复为未使用
         card.setStatus(card.getUseTime() != null ? 1 : 0);
         cardRepository.save(card);
-        cardStatusRepository.findByCardHash(card.getEncryptedKey())
+        cardStatusRepository.findByCardHashForUpdate(card.getEncryptedKey())
                 .ifPresent(status -> {
                     status.setIsValid(true);
                     cardStatusRepository.save(status);
@@ -616,7 +795,8 @@ public class CardService {
      */
     @Transactional
     public void setCardStatus(Integer cardId, int status) {
-        Card card = cardRepository.findById(cardId)
+        // M6 修复：与验证路径同悲观锁
+        Card card = cardRepository.findByIdForUpdate(cardId)
                 .orElseThrow(() -> new BusinessException("卡密不存在"));
         card.setStatus(status);
         cardRepository.save(card);
@@ -629,12 +809,15 @@ public class CardService {
      */
     @Transactional
     public void unbindMachineCode(Integer cardId) {
-        Card card = cardRepository.findById(cardId)
+        // M6 修复：与验证路径同悲观锁
+        Card card = cardRepository.findByIdForUpdate(cardId)
                 .orElseThrow(() -> new BusinessException("卡密不存在"));
         if (card.getStatus() == 2) {
             throw new BusinessException("已停用的卡密不能解绑机器码");
         }
         card.setMachineCode(null);
+        // M11：管理员解绑是自助配额用尽后的救济通道，重置自助解绑计数
+        card.setUnbindCount(0);
         cardRepository.save(card);
     }
 
@@ -669,6 +852,13 @@ public class CardService {
         if (!card.getMachineCode().equals(machineCode)) {
             throw new BusinessException("机器码不匹配");
         }
+        // M11 修复：自助解绑限次（默认 3 次），防止"解绑→A 机验证→解绑→B 机验证"
+        // 无限换机架空设备绑定防共享；超限后由管理员解绑救济（重置计数）
+        int used = card.getUnbindCount() != null ? card.getUnbindCount() : 0;
+        if (used >= MAX_SELF_UNBIND_COUNT) {
+            throw new BusinessException("自助解绑次数已用完（" + MAX_SELF_UNBIND_COUNT + " 次），请联系管理员");
+        }
+        card.setUnbindCount(used + 1);
         card.setMachineCode(null);
         cardRepository.save(card);
     }
@@ -756,9 +946,7 @@ public class CardService {
                 CardStatus status = new CardStatus();
                 status.setCardHash(encryptedKey);
                 status.setIsValid(true);
-                if ("time".equals(order.getCardType()) && days != null) {
-                    status.setExpireTime(LocalDateTime.now().plusDays(days));
-                }
+                // H3：订单发货的时长卡同样激活起算，expireTime 由首次验证激活时写入
                 if ("count".equals(order.getCardType()) && totalCount != null) {
                     status.setTotalCount(totalCount);
                     status.setRemainCount(totalCount);
@@ -781,10 +969,7 @@ public class CardService {
                 card.setApiKeyId(null);
                 card.setVerifyMethod(Card.VerifyMethod.web);
                 card.setEncryptionType("advanced");
-                // 同步写入过期时间，与管理后台展示保持一致
-                if (Card.CardType.time.name().equals(order.getCardType()) && days != null) {
-                    card.setExpireTime(LocalDateTime.now().plusDays(days));
-                }
+                // H3：Card.expireTime 激活前保持 null，首次验证激活时同步写入
                 cards.add(card);
 
                 cardKeys.add(cardKey);
@@ -852,7 +1037,8 @@ public class CardService {
      */
     @Transactional
     public void deleteCard(Integer cardId) {
-        Card card = cardRepository.findById(cardId)
+        // M6 修复：与验证路径同悲观锁，防止删除与验证并发时脏写
+        Card card = cardRepository.findByIdForUpdate(cardId)
                 .orElseThrow(() -> new BusinessException("卡密不存在"));
         // Delete cipher and status first
         cardCipherRepository.findByCardHash(card.getEncryptedKey())
@@ -873,42 +1059,70 @@ public class CardService {
      */
     @Transactional
     public Card updateCard(Integer cardId, Map<String, Object> updates) {
-        Card card = cardRepository.findById(cardId)
+        // M6 修复：与验证路径同悲观锁，防止并发全列更新回滚刚写入的绑定/使用记录
+        Card card = cardRepository.findByIdForUpdate(cardId)
                 .orElseThrow(() -> new BusinessException("卡密不存在"));
         boolean needSyncStatus = false;
+        boolean typeChanged = false;
         if (updates.containsKey("cardType")) {
             try {
-                card.setCardType(Card.CardType.valueOf(updates.get("cardType").toString()));
+                Card.CardType newType = Card.CardType.valueOf(updates.get("cardType").toString());
+                typeChanged = newType != card.getCardType();
+                card.setCardType(newType);
             } catch (IllegalArgumentException e) {
                 throw new BusinessException("无效的卡密类型: " + updates.get("cardType"));
             }
         }
         if (updates.containsKey("duration")) {
-            try {
-                card.setDuration(((Number) updates.get("duration")).intValue());
-            } catch (ClassCastException | NullPointerException e) {
-                throw new BusinessException("duration 字段格式无效");
+            int newDuration = parseNonNegativeInt(updates.get("duration"), "duration");
+            if (card.getCardType() == Card.CardType.time && newDuration <= 0) {
+                throw new BusinessException("时长卡有效时长必须大于 0 天");
             }
+            card.setDuration(newDuration);
+            needSyncStatus = true;
         }
         if (updates.containsKey("totalCount")) {
-            try {
-                card.setTotalCount(((Number) updates.get("totalCount")).intValue());
+            Object v = updates.get("totalCount");
+            if (v == null) {
+                // M7/前端契约：时长卡 totalCount 传 null（不适用）时忽略；次数卡不允许 null
+                if (card.getCardType() == Card.CardType.count) {
+                    throw new BusinessException("次数卡必须指定总次数");
+                }
+            } else {
+                if (card.getCardType() == Card.CardType.time) {
+                    throw new BusinessException("时长卡不支持修改总次数");
+                }
+                int n = parseNonNegativeInt(v, "totalCount");
+                if (n <= 0) {
+                    throw new BusinessException("总次数必须大于 0");
+                }
+                card.setTotalCount(n);
                 needSyncStatus = true;
-            } catch (ClassCastException | NullPointerException e) {
-                throw new BusinessException("totalCount 字段格式无效");
             }
         }
         if (updates.containsKey("remainingCount")) {
-            try {
-                card.setRemainingCount(((Number) updates.get("remainingCount")).intValue());
+            Object v = updates.get("remainingCount");
+            if (v == null) {
+                if (card.getCardType() == Card.CardType.count) {
+                    throw new BusinessException("次数卡必须指定剩余次数");
+                }
+            } else {
+                if (card.getCardType() == Card.CardType.time) {
+                    throw new BusinessException("时长卡不支持修改剩余次数");
+                }
+                card.setRemainingCount(parseNonNegativeInt(v, "remainingCount"));
                 needSyncStatus = true;
-            } catch (ClassCastException | NullPointerException e) {
-                throw new BusinessException("remainingCount 字段格式无效");
             }
         }
         if (updates.containsKey("verifyMethod")) {
             try {
-                card.setVerifyMethod(Card.VerifyMethod.valueOf(updates.get("verifyMethod").toString()));
+                Card.VerifyMethod newMethod = Card.VerifyMethod.valueOf(updates.get("verifyMethod").toString());
+                // L10：系统仅提供 POST 验证接口，get 方式无法兑现，配置入口拦截，
+                // 避免给管理员错误预期（存量 get 卡不受影响，仍按原行为验证）
+                if (newMethod == Card.VerifyMethod.get) {
+                    throw new BusinessException("暂不支持 GET 验证方式，请选择 web 或 post");
+                }
+                card.setVerifyMethod(newMethod);
             } catch (IllegalArgumentException e) {
                 throw new BusinessException("无效的验证方式: " + updates.get("verifyMethod"));
             }
@@ -925,25 +1139,60 @@ public class CardService {
         if (updates.containsKey("allowReverify")) {
             card.setAllowReverify(parseBooleanFlexible(updates.get("allowReverify")));
         }
-        // 剩余次数不能超过总次数，防止误操作把已用尽的卡"改出"剩余次数
-        if (card.getRemainingCount() != null && card.getTotalCount() != null
-                && card.getRemainingCount() > card.getTotalCount()) {
-            throw new BusinessException("剩余次数不能大于总次数");
+        // M7：次数字段下界与一致性校验（此前负数可入库、两个相等负数绕过 remaining>total 检查）
+        if (card.getCardType() == Card.CardType.count) {
+            if (card.getTotalCount() == null || card.getTotalCount() <= 0) {
+                throw new BusinessException("次数卡总次数必须大于 0");
+            }
+            if (card.getRemainingCount() == null || card.getRemainingCount() < 0) {
+                throw new BusinessException("剩余次数不能为负数");
+            }
+            if (card.getRemainingCount() > card.getTotalCount()) {
+                throw new BusinessException("剩余次数不能大于总次数");
+            }
+        }
+        // M7：时长/类型变更联动到期时间——时长卡按首次使用时间（激活起算）重算，
+        // 未激活保持 null；改型为次数卡清除到期时间。此前改 duration 不触碰 expireTime、
+        // 次数卡改 time 会造出永不过期卡。
+        if (card.getCardType() == Card.CardType.time) {
+            if (card.getDuration() == null || card.getDuration() <= 0) {
+                throw new BusinessException("时长卡必须指定有效时长（天）");
+            }
+            if (typeChanged || updates.containsKey("duration")) {
+                card.setExpireTime(card.getUseTime() != null
+                        ? card.getUseTime().plusDays(card.getDuration()) : null);
+                needSyncStatus = true;
+            }
+        } else if (typeChanged) {
+            card.setExpireTime(null);
+            needSyncStatus = true;
         }
         Card saved = cardRepository.save(card);
-        // 同步更新 CardStatus 表对应字段，保持主表与状态表一致
+        // 同步更新 CardStatus 表，保持主表与状态表一致；
+        // V3：状态行缺失时兜底重建（此前 ifPresent 静默跳过，编辑永不生效）
         if (needSyncStatus) {
-            cardStatusRepository.findByCardHash(card.getEncryptedKey()).ifPresent(status -> {
-                if (card.getTotalCount() != null) {
-                    status.setTotalCount(card.getTotalCount());
-                }
-                if (card.getRemainingCount() != null) {
-                    status.setRemainCount(card.getRemainingCount());
-                }
-                cardStatusRepository.save(status);
-            });
+            CardStatus status = resolveOrCreateCardStatus(card);
+            if (card.getCardType() == Card.CardType.count) {
+                status.setTotalCount(card.getTotalCount());
+                status.setRemainCount(card.getRemainingCount());
+            }
+            status.setExpireTime(card.getExpireTime());
+            cardStatusRepository.save(status);
         }
         return saved;
+    }
+
+    /** M7：解析非负整数字段，拒绝负数与格式错误（此前负数次数可入库） */
+    private int parseNonNegativeInt(Object value, String fieldName) {
+        try {
+            int n = ((Number) value).intValue();
+            if (n < 0) {
+                throw new BusinessException(fieldName + " 不能为负数");
+            }
+            return n;
+        } catch (ClassCastException | NullPointerException e) {
+            throw new BusinessException(fieldName + " 字段格式无效");
+        }
     }
 
     /**

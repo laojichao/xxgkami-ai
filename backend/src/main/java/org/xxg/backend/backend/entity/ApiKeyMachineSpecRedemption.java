@@ -11,7 +11,10 @@ import java.time.LocalDateTime;
 @Data
 @EqualsAndHashCode(of = "id")
 @Entity
-@Table(name = "api_key_machine_spec_redemption")
+@Table(name = "api_key_machine_spec_redemption", uniqueConstraints = {
+    // M9：每密钥每机器码每规格仅一条兑换记录，未来接线时以插入冲突实现原子一次性
+    @UniqueConstraint(name = "uk_redemption_key_machine_spec", columnNames = {"api_key_id", "machine_code", "spec_key"})
+})
 public class ApiKeyMachineSpecRedemption {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

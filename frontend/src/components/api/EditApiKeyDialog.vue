@@ -41,9 +41,10 @@
 
         <div class="form-group">
           <label>同机同规格仅一次（JSON）</label>
-          <textarea v-model="form.machineSpecOnceConfig" rows="5" placeholder='例如：{"enabled":true,"rules":[{"card_type":"time","duration":1}]}'></textarea>
+          <!-- M9：一次性兑换校验尚未在发卡流程实现，配置入口禁用，避免"可配置但不生效" -->
+          <textarea v-model="form.machineSpecOnceConfig" rows="5" disabled placeholder="功能尚未实现，暂不支持配置"></textarea>
           <small style="color: #666; font-size: 0.8rem; display: block; margin-top: 0.2rem;">
-            匹配的卡类型+规格在本密钥下每台机器码仅可成功核销一次。可写自定义 spec_key 精确指定一条规则。留空表示不启用；保存空内容将清空配置。
+            该功能尚未实现，配置入口已禁用（后端同样拒绝写入），实现后恢复。
           </small>
         </div>
 

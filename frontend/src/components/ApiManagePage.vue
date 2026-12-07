@@ -214,6 +214,10 @@ const fetchApiKeys = async () => {
 const fetchUsers = async () => {
   try {
     const res = await apiKeyApi.getAllUsers()
+    // 分页拉全量中途失败时返回 partial:true，必须提示，避免分配用户弹窗静默缺人
+    if (res && res.partial) {
+      ElMessage.warning(res.message || '数据未完整加载，仅展示部分用户')
+    }
     // 后端 /admin/users 返回统一响应格式，data 为 Spring Data Page 对象
     // （{content:[...], totalElements, ...}）。此前读取 res.users 恒为 undefined，
     // 导致「用户管理」弹窗中可选用户列表始终为空。

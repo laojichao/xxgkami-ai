@@ -178,6 +178,11 @@ public class WebhookService {
                 }
             }
 
+            // L5：IPv6 ULA fc00::/7 拦截（isSiteLocalAddress 仅覆盖已废弃的 fec0::/10）
+            byte[] addrBytes = addr.getAddress();
+            if (addrBytes.length == 16 && (addrBytes[0] & 0xFE) == 0xFC) {
+                return null;
+            }
             if (addr.isLoopbackAddress() || addr.isSiteLocalAddress()
                     || addr.isLinkLocalAddress() || addr.isAnyLocalAddress()) {
                 return null;

@@ -43,6 +43,23 @@ const processQueue = (error, token = null) => {
 };
 
 /**
+ * 将 2xx 响应体解析为统一 JSON 格式。
+ * <p>历史缺陷：任意非 JSON 的 2xx 响应（网关错误页、HTML、纯文本）被包装为
+ * success:true，调用方把失败当成功。现改为校验内容形态：尝试按 JSON 解析
+ * （不依赖 content-type，兼容网关改写头部的场景），解析失败或结果不是对象时
+ * 返回 success:false 并带提示；正常 JSON 响应行为不变。</p>
+ */
+async function parseJsonBody(response) {
+  const text = await response.text();
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch (e) { /* 非 JSON 文本，走下方统一失败返回 */ }
+  logger.error('API returned non-JSON/invalid response:', response.url, text.slice(0, 200));
+  return { success: false, message: '服务器响应格式异常（预期 JSON），请稍后重试' };
+}
+
+/**
  * 通用的API请求函数
  * <p>使用 httpOnly Cookie 进行认证，所有请求自动携带 Cookie（credentials: 'include'），
  * 不再从 localStorage 读取 Token，也不再设置 Authorization 头部。</p>
@@ -99,11 +116,10 @@ async function apiRequest(endpoint, options = {}) {
            // 复用旧 signal 会导致重试请求失去超时控制（永久挂起）。
            const retryController = new AbortController();
            const retryTimeout = setTimeout(() => retryController.abort(), API_REQUEST_TIMEOUT_MS);
-           return fetch(url, { ...config, signal: retryController.signal }).then(res => {
-             if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
-             const ct = res.headers.get("content-type");
-             return ct && ct.includes("application/json") ? res.json() : res.text();
-           }).finally(() => clearTimeout(retryTimeout));
+            return fetch(url, { ...config, signal: retryController.signal }).then(res => {
+              if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
+              return parseJsonBody(res);
+            }).finally(() => clearTimeout(retryTimeout));
          });
        }
 
@@ -142,10 +158,7 @@ async function apiRequest(endpoint, options = {}) {
                  const errText = await retryResponse.text().catch(() => '');
                  throw new Error(errText || `HTTP error! status: ${retryResponse.status}`);
                }
-               const retryCt = retryResponse.headers.get("content-type");
-               return retryCt && retryCt.includes("application/json")
-                 ? await retryResponse.json()
-                 : { success: true, data: await retryResponse.text() };
+                return await parseJsonBody(retryResponse);
            } else {
                throw new Error('Refresh failed');
            }
@@ -209,15 +222,8 @@ async function apiRequest(endpoint, options = {}) {
       throw new Error(errorMsg);
     }
 
-    // Check content type before parsing JSON
-    const contentType = response.headers.get("content-type");
-    if (contentType && contentType.includes("application/json")) {
-      return await response.json();
-    } else {
-      // 非 JSON 响应包装为统一格式，避免调用方访问 .success 时报错
-      const text = await response.text();
-      return { success: true, data: text, message: text };
-    }
+    // 校验响应内容形态：非 JSON / 解析失败返回 success:false，不再伪装成功
+    return await parseJsonBody(response);
   } catch (error) {
     if (error.name === 'AbortError') {
       throw new Error('请求超时，请检查网络连接');
@@ -305,10 +311,10 @@ export const authApi = {
   /**
    * 获取TOTP配置信息
    */
-  async setupTotp(id) {
+  async setupTotp(id, password) {
     return await apiRequest('/auth/totp/setup', {
       method: 'POST',
-      body: JSON.stringify({ id })
+      body: JSON.stringify({ id, password })
     });
   },
 
@@ -562,15 +568,22 @@ export const cardApi = {
     const maxPages = 100;
     const allCards = [];
     let page = 0;
+    let truncated = false;
     while (page < maxPages) {
       const res = await apiRequest(`/cards/admin/all?page=${page}&size=${pageSize}`);
-      if (!res.success || !res.data) break;
+      // 中途业务失败：已拉取的数据不完整，必须显式标记，不能静默缺页
+      if (!res.success || !res.data) { truncated = true; break; }
       const content = Array.isArray(res.data) ? res.data : (res.data.content || []);
       allCards.push(...content);
       if (content.length < pageSize) break;
       page++;
     }
+    // 触达页数上限且最后一页仍满页，说明还有数据未拉取
+    if (page >= maxPages) truncated = true;
     // 返回格式与单次调用保持一致（data 为数组），调用方无需感知分页细节
+    if (truncated) {
+      return { success: true, partial: true, data: allCards, message: '数据未完整加载，仅获取到部分卡密，请重试或检查网络' };
+    }
     return { success: true, data: allCards };
   },
 
@@ -807,10 +820,11 @@ export const orderApi = {
   /**
    * 更新订单状态（管理员）
    */
-  async updateOrderStatus(orderNo, status) {
+  async updateOrderStatus(orderNo, status, redeliver = false) {
     return await apiRequest('/orders/admin/updateStatus', {
       method: 'POST',
-      body: JSON.stringify({ orderNo, status })
+      // M10：redeliver=true 仅用于已取消订单的显式补发（须先核实网关收款）
+      body: JSON.stringify(redeliver ? { orderNo, status, redeliver: true } : { orderNo, status })
     });
   }
 };
@@ -866,13 +880,19 @@ export const apiKeyApi = {
     const maxPages = 50; // 防死循环上限（5000 用户，远超业务规模）
     const allUsers = [];
     let page = 0;
+    let truncated = false;
     while (page < maxPages) {
       const res = await apiRequest(`/admin/users?page=${page}&size=${pageSize}`);
-      if (!res.success || !res.data) break;
+      // 中途业务失败：已拉取的数据不完整，必须显式标记，不能静默缺页
+      if (!res.success || !res.data) { truncated = true; break; }
       const content = Array.isArray(res.data) ? res.data : (res.data.content || []);
       allUsers.push(...content);
       if (content.length < pageSize) break;
       page++;
+    }
+    if (page >= maxPages) truncated = true;
+    if (truncated) {
+      return { success: true, partial: true, data: allUsers, message: '数据未完整加载，仅获取到部分用户，请重试或检查网络' };
     }
     return { success: true, data: allUsers };
   }
@@ -1049,80 +1069,6 @@ export const paymentApi = {
 };
 
 /**
- * 钱包API服务
- */
-export const walletApi = {
-  /**
-   * 获取当前用户钱包信息
-   */
-  async getWallet() {
-    return await apiRequest('/wallet');
-  },
-  /**
-   * 钱包充值
-   * @param {number} amount - 充值金额
-   */
-  async recharge(amount) {
-    return await apiRequest('/wallet/recharge', {
-      method: 'POST',
-      body: JSON.stringify({ amount })
-    });
-  },
-  /**
-   * 获取交易记录（分页）
-   * @param {number} page - 页码，默认0
-   * @param {number} size - 每页条数，默认20
-   */
-  async getTransactions(page = 0, size = 20) {
-    return await apiRequest(`/wallet/transactions?page=${page}&size=${size}`);
-  }
-};
-
-/**
- * 安全API服务（IP黑名单、访问日志）
- */
-export const securityApi = {
-  /**
-   * 获取IP黑名单列表
-   */
-  async getBlacklist() {
-    return await apiRequest('/security/blacklist');
-  },
-  /**
-   * 封禁指定IP
-   * @param {string} ip - 要封禁的IP地址
-   * @param {string} reason - 封禁原因
-   */
-  async blockIp(ip, reason) {
-    return await apiRequest('/security/blacklist', {
-      method: 'POST',
-      body: JSON.stringify({ ip, reason })
-    });
-  },
-  /**
-   * 解除IP封禁
-   * @param {string} ip - 要解封的IP地址
-   */
-  async unblockIp(ip) {
-    return await apiRequest(`/security/blacklist/${encodeURIComponent(ip)}`, {
-      method: 'DELETE'
-    });
-  },
-  /**
-   * 查询访问日志（分页+筛选）
-   * @param {object} params - { page, size, ip, username }
-   */
-  async getAccessLogs(params = {}) {
-    const query = new URLSearchParams();
-    if (params.page !== undefined) query.append('page', params.page);
-    if (params.size !== undefined) query.append('size', params.size);
-    if (params.ip) query.append('ip', params.ip);
-    if (params.username) query.append('username', params.username);
-    return await apiRequest(`/security/access-logs?${query.toString()}`);
-  }
-};
-
-/**
  * 公开API服务（无需认证）
  */
 export const publicApi = {
@@ -1148,7 +1094,5 @@ export default {
   maintenanceApi,
   pricingApi,
   paymentApi,
-  publicApi,
-  walletApi,
-  securityApi
+  publicApi
 };

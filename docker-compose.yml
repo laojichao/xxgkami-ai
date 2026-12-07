@@ -13,8 +13,15 @@ services:
     container_name: xxgkami-db
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?请在 .env 中设置 DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?请在 .env 中设置 DB_PASSWORD（root 密码，仅供初始化与运维）}
       MYSQL_DATABASE: kami
+      # 应用专用账户（L14）：mysql 官方镜像首次初始化时自动创建该账户并授予
+      # MYSQL_DATABASE(kami) 的 ALL PRIVILEGES，应用不再以 root 连接。
+      # 无 initdb 脚本挂载，建库由 entrypoint 完成，无需 root 参与业务初始化。
+      # 注意：MYSQL_USER/MYSQL_PASSWORD 仅在数据卷首次初始化时生效；存量
+      # mysql_data 卷升级需手动 CREATE USER + GRANT（见 .env.example 说明）。
+      MYSQL_USER: ${DB_USERNAME:?请在 .env 中设置 DB_USERNAME（应用专用账户，勿用 root）}
+      MYSQL_PASSWORD: ${DB_APP_PASSWORD:?请在 .env 中设置 DB_APP_PASSWORD（应用专用账户密码）}
       MYSQL_CHARACTER_SET_SERVER: utf8mb4
       MYSQL_COLLATION_SERVER: utf8mb4_unicode_ci
     ports:
@@ -45,8 +52,9 @@ services:
       # 安全说明：不要添加 allowPublicKeyRetrieval=true（允许向服务端索取 RSA 公钥，
       # 中间人可借此解密认证握手）。application.properties 已刻意移除该参数。
       DB_URL: jdbc:mysql://db:3306/kami?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai
-      DB_USERNAME: root
-      DB_PASSWORD: ${DB_PASSWORD:?请在 .env 中设置 DB_PASSWORD}
+      # 应用以专用账户连接（与 db 服务 MYSQL_USER/MYSQL_PASSWORD 同源），不再使用 root
+      DB_USERNAME: ${DB_USERNAME:?请在 .env 中设置 DB_USERNAME（应用专用账户，勿用 root）}
+      DB_PASSWORD: ${DB_APP_PASSWORD:?请在 .env 中设置 DB_APP_PASSWORD（应用专用账户密码）}
       DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
       DB_POOL_MIN_IDLE: ${DB_POOL_MIN_IDLE:-5}
       # 默认 validate（与 application.properties 及 .env.example 保持一致）：

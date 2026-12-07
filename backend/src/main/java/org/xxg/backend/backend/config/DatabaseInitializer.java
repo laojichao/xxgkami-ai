@@ -123,6 +123,30 @@ public class DatabaseInitializer implements CommandLineRunner {
         }
     }
 
+    /**
+     * 幂等创建唯一索引：索引不存在时执行 ALTER TABLE ADD UNIQUE INDEX。
+     * <p>存量表可能有重复数据导致创建失败，此时跳过并告警（不阻断启动）。</p>
+     */
+    private void addUniqueIndexIfMissing(String table, String indexName, String columns) {
+        try {
+            Object exists = entityManager.createNativeQuery(
+                    "SELECT COUNT(*) FROM information_schema.STATISTICS "
+                    + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND INDEX_NAME = ?2")
+                    .setParameter(1, table)
+                    .setParameter(2, indexName)
+                    .getSingleResult();
+            if (exists instanceof Number && ((Number) exists).intValue() > 0) {
+                return;
+            }
+            entityManager.createNativeQuery(
+                    "ALTER TABLE " + table + " ADD UNIQUE INDEX " + indexName + " (" + columns + ")")
+                    .executeUpdate();
+            log.info("Schema 迁移：已为 {} 添加唯一索引 {}", table, indexName);
+        } catch (Exception e) {
+            log.warn("Schema 迁移 {}.{} 唯一索引创建跳过（可能存在存量重复数据）: {}", table, indexName, e.getMessage());
+        }
+    }
+
     @PersistenceContext
     private EntityManager entityManager;
 
@@ -179,6 +203,14 @@ public class DatabaseInitializer implements CommandLineRunner {
         // 漏看即留下全网已知的管理员口令。置 1 后登录响应携带 mustChangePassword=true，
         // 前端强制进入改密流程；管理员通过 /user/password 改密后由 UserService 清零
         addColumnIfMissing("admins", "must_change_password", "TINYINT(1) NOT NULL DEFAULT 0");
+        // M11 自助解绑限次计数：存量库幂等补列，全新安装由 DDL_AUTO 直接建出
+        addColumnIfMissing("cards", "unbind_count", "INT NOT NULL DEFAULT 0");
+        // M9：兑换记录唯一索引（存量库幂等创建；存在重复数据时跳过并告警）
+        addUniqueIndexIfMissing("api_key_machine_spec_redemption", "uk_redemption_key_machine_spec",
+                "api_key_id, machine_code, spec_key");
+        // L8：钱包流水幂等唯一索引（user_id+order_no+type；order_no 为 NULL 的行不受约束，
+        // 存量重复数据时跳过并告警，不阻断启动）
+        addUniqueIndexIfMissing("wallet_transactions", "uk_wtx_user_order_type", "user_id, order_no, type");
 
         // 历史列定义迁移（验证码哈希化 + 订单发货 system 创建者引入）：
         // 两处均只改实体 columnDefinition，ddl-auto=update 不会改写已存在的列定义，

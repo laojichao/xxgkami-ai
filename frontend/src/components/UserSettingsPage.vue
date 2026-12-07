@@ -40,7 +40,6 @@
 
 <script setup>
 import { ref } from 'vue'
-import CryptoJS from 'crypto-js'
 import QRCode from 'qrcode'
 import { ElMessage } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
@@ -54,7 +53,9 @@ const qrCodeUrl = ref('')
 
 /**
  * 显示绑定二维码：获取绑定Token，构造服务器连接信息，
- * 使用AES加密后生成二维码供手机App扫描
+ * 以明文 JSON 编入二维码供手机App扫描。
+ * 一次性 bindToken 本身即凭证（后端 /auth/bind/validate 校验归属与有效期），
+ * 无需加密；此前的 AES 密钥由 token 派生而 token 又在密文里，属循环设计，无人能解。
  */
 const showBindQRCode = async () => {
   try {
@@ -97,25 +98,12 @@ const showBindQRCode = async () => {
       token: token
     }
     
+    // 明文 JSON 编入二维码：绑定信息不含密码等秘密，
+    // token 为一次性短时令牌，扫码方凭 token 走 /auth/bind/validate 完成绑定
     const jsonString = JSON.stringify(data)
 
-    // AES加密 — 使用从绑定Token派生的密钥，避免硬编码密钥泄露
-    // 通过 SHA256(token + salt) 派生 16 字节密钥，每次绑定密钥不同
-    const derivedKey = CryptoJS.SHA256(token + ':xxgkami-bind-salt').toString(CryptoJS.enc.Hex).substring(0, 32)
-    const key = CryptoJS.enc.Utf8.parse(derivedKey)
-    const iv = CryptoJS.lib.WordArray.random(16)
-
-    const encrypted = CryptoJS.AES.encrypt(jsonString, key, {
-      iv: iv,
-      mode: CryptoJS.mode.CBC,
-      padding: CryptoJS.pad.Pkcs7
-    })
-
-    // 将 IV 和密文一起编码，解密端需要先提取 IV
-    const encryptedString = iv.toString(CryptoJS.enc.Base64) + ':' + encrypted.toString()
-    
     // 3. 生成二维码
-    qrCodeUrl.value = await QRCode.toDataURL(encryptedString, {
+    qrCodeUrl.value = await QRCode.toDataURL(jsonString, {
       errorCorrectionLevel: 'M',
       margin: 2,
       width: 240,

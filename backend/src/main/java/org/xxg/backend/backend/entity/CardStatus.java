@@ -3,6 +3,7 @@ package org.xxg.backend.backend.entity;
 import jakarta.persistence.*;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import org.hibernate.annotations.DynamicUpdate;
 import java.time.LocalDateTime;
 
 /**
@@ -11,6 +12,7 @@ import java.time.LocalDateTime;
 @Data
 @EqualsAndHashCode(of = "id")
 @Entity
+@DynamicUpdate
 @Table(name = "card_status")
 public class CardStatus {
     @Id

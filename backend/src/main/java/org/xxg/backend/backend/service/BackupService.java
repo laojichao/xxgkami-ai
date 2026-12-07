@@ -20,6 +20,8 @@ import java.util.Set;
  */
 @Service
 public class BackupService {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(BackupService.class);
+
     @Value("${spring.datasource.url:}")
     private String dbUrl;
     @Value("${spring.datasource.username:root}")
@@ -37,6 +39,12 @@ public class BackupService {
      */
     @Value("${backup.dir:backups}")
     private String backupDir;
+
+    /** L6：可选备份加密密钥（环境变量 BACKUP_ENCRYPTION_KEY）。配置后备份输出
+     * AES-256-GCM 加密的 .sql.enc 并删除明文；未配置时保持明文 .sql 并告警
+     * （备份含 settings 表支付密钥等敏感配置明文）。 */
+    @Value("${backup.encryption-key:}")
+    private String backupEncryptionKey;
 
     public String backup() throws Exception {
         // 路径遍历验证：确保备份目录在允许的范围内
@@ -123,6 +131,14 @@ public class BackupService {
         } catch (Exception e) {
             // Windows 等不支持 POSIX 权限的系统忽略此错误
         }
+        // L6：可选加密——备份含 settings 表支付密钥等敏感配置明文，
+        // 配置 BACKUP_ENCRYPTION_KEY 后输出 .sql.enc 并删除明文 .sql
+        String resultName = filename;
+        if (backupEncryptionKey != null && !backupEncryptionKey.isBlank()) {
+            resultName = encryptBackupFile(backupFile, filename);
+        } else {
+            log.warn("备份 {} 为明文 SQL（含支付密钥等敏感配置）。建议配置 BACKUP_ENCRYPTION_KEY 启用 AES-256-GCM 加密", filename);
+        }
         // 清理空的 .err 文件：备份成功时 stderr 重定向文件通常为空，
         // 残留会在备份卷中随时间累积（仅保留失败场景的 stderr 供排查）
         try {
@@ -135,7 +151,48 @@ public class BackupService {
             // 清理失败不影响备份结果
         }
         // 仅返回文件名，不暴露服务器完整路径
-        return filename;
+        return resultName;
+    }
+
+    /**
+     * L6：AES-256-GCM 流式加密备份文件。输出格式：12 字节随机 IV + GCM 密文（含 16 字节标签）。
+     * 密钥 = SHA-256(BACKUP_ENCRYPTION_KEY)。恢复时须用同一密钥先解密，
+     * 解密示例（Python cryptography 库）：
+     * <pre>
+     * from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+     * import hashlib, sys
+     * key = hashlib.sha256(sys.argv[1].encode()).digest()
+     * data = open(sys.argv[2], 'rb').read()
+     * open(sys.argv[3], 'wb').write(AESGCM(key).decrypt(data[:12], data[12:], None))
+     * </pre>
+     */
+    private String encryptBackupFile(File backupFile, String filename) throws Exception {
+        byte[] iv = new byte[12];
+        new java.security.SecureRandom().nextBytes(iv);
+        byte[] keyBytes = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(backupEncryptionKey.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
+                new javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                new javax.crypto.spec.GCMParameterSpec(128, iv));
+        File encFile = new File(backupFile.getParentFile(), filename + ".enc");
+        try (InputStream in = new FileInputStream(backupFile);
+             OutputStream fout = new FileOutputStream(encFile)) {
+            fout.write(iv);
+            try (javax.crypto.CipherOutputStream cout = new javax.crypto.CipherOutputStream(fout, cipher)) {
+                in.transferTo(cout);
+            }
+        }
+        // 加密成功后删除明文，权限沿用仅所有者可读写
+        Files.deleteIfExists(backupFile.toPath());
+        try {
+            if (encFile.toPath().getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                Files.setPosixFilePermissions(encFile.toPath(), PosixFilePermissions.fromString("rw-------"));
+            }
+        } catch (Exception ignore) {
+            // Windows 等不支持 POSIX 权限的系统忽略
+        }
+        return filename + ".enc";
     }
 
     /**

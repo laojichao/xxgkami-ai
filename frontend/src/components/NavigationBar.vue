@@ -136,8 +136,8 @@
     </div>
   </aside>
 
-  <!-- 管理员账号设置弹窗（仅邮箱：后端 /auth/admin/update 只消费 email 字段，
-       历史版本展示的用户名/密码输入框被后端静默丢弃，造成"已改密"的错误预期） -->
+  <!-- 管理员账号设置弹窗（邮箱 + 当前密码重认证：后端 /auth/admin/update 消费 email 与 password 字段，
+       修改邮箱须验证当前密码，防止失窃会话无密码改邮箱接收恢复码） -->
   <el-dialog
     v-model="showAdminModal"
     title="管理员账号设置"
@@ -148,6 +148,9 @@
     <el-form :model="adminForm" label-width="80px">
       <el-form-item label="邮箱">
         <el-input v-model="adminForm.email" placeholder="请输入管理员邮箱" />
+      </el-form-item>
+      <el-form-item label="当前密码">
+        <el-input v-model="adminForm.password" type="password" show-password placeholder="修改邮箱需验证当前密码" autocomplete="new-password" />
       </el-form-item>
     </el-form>
     <template #footer>
@@ -186,7 +189,8 @@ const showAdminModal = ref(false)
 const updating = ref(false)
 /** 管理员账号编辑表单 */
 const adminForm = reactive({
-  email: ''
+  email: '',
+  password: ''
 })
 
 /** 切换侧边栏折叠/展开状态 */
@@ -216,15 +220,21 @@ const handleCommand = (command) => {
 /** 打开管理员账号设置弹窗，回填当前用户名和邮箱 */
 const openAdminModal = () => {
   adminForm.email = props.userInfo?.email || ''
+  adminForm.password = ''
   showAdminModal.value = true
 }
 
 /** 提交管理员账号更新请求，成功后强制重新登录（仅邮箱可改） */
 const updateAdminProfile = async () => {
+  if (!adminForm.password) {
+    ElMessage.error('请输入当前密码以验证身份')
+    return
+  }
   try {
     updating.value = true
     const res = await authApi.updateAdmin({
-      email: adminForm.email
+      email: adminForm.email,
+      password: adminForm.password
     })
     
     if (res.success) {

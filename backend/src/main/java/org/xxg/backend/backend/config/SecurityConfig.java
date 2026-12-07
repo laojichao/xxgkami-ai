@@ -14,6 +14,7 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.xxg.backend.backend.filter.JwtRequestFilter;
+import org.xxg.backend.backend.filter.MaintenanceEnforcementFilter;
 import org.xxg.backend.backend.filter.RateLimitFilter;
 import org.xxg.backend.backend.filter.RequestMonitorFilter;
 
@@ -36,12 +37,14 @@ public class SecurityConfig {
     private final JwtRequestFilter jwtRequestFilter;
     private final RequestMonitorFilter requestMonitorFilter;
     private final RateLimitFilter rateLimitFilter;
+    private final MaintenanceEnforcementFilter maintenanceEnforcementFilter;
 
     public SecurityConfig(JwtRequestFilter jwtRequestFilter, RequestMonitorFilter requestMonitorFilter,
-                          RateLimitFilter rateLimitFilter) {
+                          RateLimitFilter rateLimitFilter, MaintenanceEnforcementFilter maintenanceEnforcementFilter) {
         this.jwtRequestFilter = jwtRequestFilter;
         this.requestMonitorFilter = requestMonitorFilter;
         this.rateLimitFilter = rateLimitFilter;
+        this.maintenanceEnforcementFilter = maintenanceEnforcementFilter;
     }
 
     /**
@@ -184,7 +187,9 @@ public class SecurityConfig {
             )
             .addFilterBefore(requestMonitorFilter, UsernamePasswordAuthenticationFilter.class)
             .addFilterBefore(rateLimitFilter, UsernamePasswordAuthenticationFilter.class)
-            .addFilterBefore(jwtRequestFilter, UsernamePasswordAuthenticationFilter.class);
+            .addFilterBefore(jwtRequestFilter, UsernamePasswordAuthenticationFilter.class)
+            // M2：维护模式强制执行须在 JWT 认证之后（依赖 SecurityContext 判定管理员豁免）
+            .addFilterAfter(maintenanceEnforcementFilter, JwtRequestFilter.class);
         return http.build();
     }
 }

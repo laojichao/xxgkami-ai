@@ -20,4 +20,8 @@ public class UpdateOrderStatusRequest {
     @NotBlank(message = "状态值不能为空")
     @Pattern(regexp = "^(completed|failed)$", message = "无效的状态值，仅支持 completed 或 failed")
     private String status;
+
+    /** M10：对已取消（超时）订单显式补发发货的确认标记。
+     *  仅管理员补发通道使用，须先人工核实支付网关实际收款。 */
+    private Boolean redeliver;
 }

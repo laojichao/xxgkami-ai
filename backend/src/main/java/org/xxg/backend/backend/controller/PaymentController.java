@@ -104,7 +104,12 @@ public class PaymentController {
      * @param params 支付平台传入的回调参数
      * @return 处理结果字符串
      */
-    @PostMapping("/notify")
+    // V2：同时接受 GET/POST——主流易支付网关异步通知为 GET，
+    // 此前 POST-only 会使 GET 回调永远 405、订单只能手动完成。
+    // 安全性不依赖 HTTP 方法：验签 + 可选 IP 白名单照常执行。
+    @org.springframework.web.bind.annotation.RequestMapping(value = "/notify",
+            method = {org.springframework.web.bind.annotation.RequestMethod.GET,
+                      org.springframework.web.bind.annotation.RequestMethod.POST})
     public String notify(@RequestParam Map<String, String> params, jakarta.servlet.http.HttpServletRequest request) {
         Set<String> whitelist = parseWhitelist(callbackIpWhitelist);
         if (!whitelist.isEmpty()) {

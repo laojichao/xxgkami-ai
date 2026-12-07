@@ -99,9 +99,10 @@ cp .env.example .env
 | 变量 | 必填 | 说明 |
 |------|------|------|
 | `JWT_SECRET` | 是 | JWT 签名密钥，长度 >= 32 字符 |
-| `DB_PASSWORD` | 是 | MySQL root 密码 |
+| `DB_PASSWORD` | 是 | Docker 部署：MySQL root 密码（仅供容器初始化与运维，应用不再以 root 连接）；手动部署：后端连接所用账户的密码 |
 | `DB_URL` | 否 | 数据库连接地址，默认 localhost:3306/kami |
-| `DB_USERNAME` | 否 | 数据库用户名，默认 root |
+| `DB_USERNAME` | 是 | 应用专用数据库账户名（勿用 root，**无默认值，必须注入**）；Docker 部署同时注入 mysql 容器 `MYSQL_USER`，首次初始化自动建户并授予 kami 库权限 |
+| `DB_APP_PASSWORD` | Docker 必填 | 应用专用账户密码（compose 注入 mysql 容器 `MYSQL_PASSWORD`，并作为后端 `DB_PASSWORD`） |
 | `CORS_ALLOWED_ORIGINS` | 否 | CORS 允许域名，默认 localhost:3000,5173 |
 | `MAIL_HOST/USERNAME/PASSWORD` | 否 | 邮件服务配置 |
 | `LOG_LEVEL` | 否 | 日志级别，默认 INFO |
@@ -109,13 +110,17 @@ cp .env.example .env
 | `OAUTH_REGISTER_TOKEN_SECRET` | 否 | OAuth 注册令牌验签密钥（与聚合登录网关共享）。**未配置时 /auth/register-bind 全部拒绝** |
 | `PAYMENT_CALLBACK_IP_WHITELIST` | 否 | 支付回调 IP 白名单（逗号分隔网关出口 IP）。配置后回调先验 IP 再验签 |
 | `BACKUP_DIR` | 否 | 数据库备份文件存放目录，默认 `./backups`（相对应用工作目录）。**以非 root 用户运行（如宝塔 www）时必须显式指向该用户可写的目录**，否则备份接口 500 |
+| `BACKUP_ENCRYPTION_KEY` | 否 | 备份加密密钥。配置后备份输出 AES-256-GCM 加密的 `.sql.enc`（密钥=SHA-256(值)）；未配置时明文 `.sql` 并告警（备份含支付密钥等敏感配置） |
+| `API_KEY_AUTH_REQUIRED` | 否 | `/cards/verify` 是否强制携带 API 密钥明文（`apiKey` 参数），默认 false 兼容存量调用方；携带密钥时始终校验启用状态。生产对接完成后建议 true |
+| `OAUTH_BIND_PROOF_REQUIRED` | 否 | 社交绑定是否要求网关 HMAC 证明（`bindProof`），默认 false；开启后裸 socialUid 绑定被拒绝（需网关同步签发证明） |
+
 
 ### 方式一：Docker 部署（推荐）
 
 ```bash
 # 1. 配置环境变量
 cp .env.example .env
-# 编辑 .env，至少填写 JWT_SECRET 和 DB_PASSWORD
+# 编辑 .env，至少填写 JWT_SECRET、DB_PASSWORD、DB_USERNAME、DB_APP_PASSWORD
 
 # 2. 启动全部服务（MySQL + 后端 + Nginx 前端）
 docker compose up -d
@@ -145,13 +150,13 @@ CREATE DATABASE kami DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```bash
 cd backend
 
-# 必须配置环境变量
+# 必须配置环境变量（DB_USERNAME 为应用专用账户，勿用 root，无默认值）
 export JWT_SECRET=your-secret-key-at-least-32-chars
-export DB_PASSWORD=your-database-password
+export DB_USERNAME=kami_app
+export DB_PASSWORD=your-app-db-password
 
 # 可选配置
 export DB_URL=jdbc:mysql://localhost:3306/kami?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai
-export DB_USERNAME=root
 export CORS_ALLOWED_ORIGINS=http://localhost:5173
 
 mvn clean package -DskipTests

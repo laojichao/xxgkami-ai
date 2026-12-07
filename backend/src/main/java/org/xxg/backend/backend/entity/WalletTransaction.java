@@ -14,6 +14,10 @@ import java.time.LocalDateTime;
 @Entity
 @Table(name = "wallet_transactions", indexes = {
     @Index(name = "idx_wtx_user_time", columnList = "user_id, create_time")
+}, uniqueConstraints = {
+    // L8：同一用户同一单号同一类型仅一条流水（充值幂等防重的数据库兜底）。
+    // order_no 为 NULL 的历史/无单号流水不受唯一约束影响（MySQL 允许多个 NULL）。
+    @UniqueConstraint(name = "uk_wtx_user_order_type", columnNames = {"user_id", "order_no", "type"})
 })
 public class WalletTransaction {
     @Id

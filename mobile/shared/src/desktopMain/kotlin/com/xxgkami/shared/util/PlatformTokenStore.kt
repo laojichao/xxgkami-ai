@@ -21,6 +21,10 @@ import javax.crypto.spec.SecretKeySpec
  * - 密钥文件独立存储在用户主目录下（.xxgkami/.key）
  * - Token 文件和密钥文件权限隔离
  *
+ * 已知限制（L16，接受现状）：密钥与密文位于同一目录 ~/.xxgkami，能读取该目录的
+ * 攻击者即可解密；当前无跨平台系统密钥库可用，待平台提供系统级密钥管理
+ * （Windows DPAPI / macOS Keychain / Linux Secret Service）后方可迁移启用。
+ *
  * 存储位置：~/.xxgkami/tokens.enc
  * 密钥位置：~/.xxgkami/.key
  *

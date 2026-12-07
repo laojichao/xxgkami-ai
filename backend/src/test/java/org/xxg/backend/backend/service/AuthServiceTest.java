@@ -481,27 +481,53 @@ class AuthServiceTest {
     }
 
     @Test
-    @DisplayName("复用检测 - 宽限期内重放上一代令牌放行并签发新令牌（并发重试不误杀）")
-    void refreshToken_GraceReplayOfPreviousToken_Accepted() {
-        String prevToken = "prev-refresh-token";
+    @DisplayName("复用检测 - 宽限期内重放上一代令牌幂等返回同一令牌对（不轮换、不重置计时）")
+    void refreshToken_GraceReplayOfPreviousToken_Idempotent() {
+        // 先做一次正常刷新：current 移入 previous，签发新令牌对并写入宽限缓存
         testUser.setRefreshToken(hashTokenLikeService("current-refresh-token"));
-        testUser.setPreviousRefreshToken(hashTokenLikeService(prevToken));
-        testUser.setRefreshRotatedAt(LocalDateTime.now().minusSeconds(10)); // 宽限期内
+        testUser.setPreviousRefreshToken(null);
+        testUser.setRefreshRotatedAt(null);
 
-        stubRefreshJwt(prevToken);
+        stubRefreshJwt("current-refresh-token");
         when(userRepository.findByUsername("testuser")).thenReturn(Optional.of(testUser));
         when(jwtUtil.generateAccessToken("testuser", "user")).thenReturn("new-access");
         when(jwtUtil.generateRefreshToken("testuser", "user")).thenReturn("new-refresh");
 
-        LoginResponse response = refreshAsUser(prevToken);
+        LoginResponse first = refreshAsUser("current-refresh-token");
+        assertEquals("new-refresh", first.getRefreshToken());
+        String previousHashAfterFirst = testUser.getPreviousRefreshToken();
+        LocalDateTime rotatedAtAfterFirst = testUser.getRefreshRotatedAt();
+        assertNotNull(rotatedAtAfterFirst);
 
-        assertNotNull(response);
-        assertEquals("new-refresh", response.getRefreshToken());
-        // 轮换推进：previous 变为轮换前的当前哈希（"current-refresh-token"），
-        // refresh 变为新令牌哈希——被重放的 prev自此退出宽限窗口，再次提交即 REUSE_DETECTED
-        assertEquals(hashTokenLikeService("current-refresh-token"), testUser.getPreviousRefreshToken());
+        // 并发重试：宽限期内重放上一代令牌 → 幂等返回上次轮换已签发的同一令牌对
+        LoginResponse replay = refreshAsUser("current-refresh-token");
+        assertEquals("new-access", replay.getToken());
+        assertEquals("new-refresh", replay.getRefreshToken());
+        // 不轮换、不重置计时：数据库状态与首次刷新后完全一致。
+        // 双方收敛到同一 current，任何一方下一次正常轮换都会使对方令牌落入 previous，
+        // 宽限期外复用即触发 REUSE_DETECTED（H2 修复核心）
+        assertEquals(previousHashAfterFirst, testUser.getPreviousRefreshToken());
         assertEquals(hashTokenLikeService("new-refresh"), testUser.getRefreshToken());
-        assertNotNull(testUser.getRefreshRotatedAt());
+        assertEquals(rotatedAtAfterFirst, testUser.getRefreshRotatedAt());
+    }
+
+    @Test
+    @DisplayName("复用检测 - 宽限期内重放但幂等缓存缺失（如重启）时拒绝放行（fail-closed）")
+    void refreshToken_GraceReplayWithoutCache_Rejected() {
+        testUser.setRefreshToken(hashTokenLikeService("current-refresh-token"));
+        testUser.setPreviousRefreshToken(hashTokenLikeService("prev-refresh-token"));
+        testUser.setRefreshRotatedAt(LocalDateTime.now().minusSeconds(10)); // 宽限期内
+
+        stubRefreshJwt("prev-refresh-token");
+        when(userRepository.findByUsername("testuser")).thenReturn(Optional.of(testUser));
+
+        // 未经过本服务实例的正常刷新，宽限缓存为空：fail-closed 要求重新登录，不签发令牌
+        BusinessException exception = assertThrows(BusinessException.class,
+                () -> refreshAsUser("prev-refresh-token"));
+        assertEquals("Refresh token 已失效，请重新登录", exception.getMessage());
+        // 不吊销、不轮换：会话状态保持原状
+        assertEquals(hashTokenLikeService("current-refresh-token"), testUser.getRefreshToken());
+        assertEquals(hashTokenLikeService("prev-refresh-token"), testUser.getPreviousRefreshToken());
     }
 
     @Test

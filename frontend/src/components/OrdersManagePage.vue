@@ -172,7 +172,7 @@
               </div>
               <div class="info-item">
                 <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
-                <span>{{ order.createTime }}</span>
+                <span>{{ formatBackendDate(order.createTime) }}</span>
               </div>
             </div>
 
@@ -217,7 +217,7 @@
             <button
               v-if="order.status === 'pending'"
               class="btn-success"
-              @click="updateOrderStatus(order.orderNo, 'completed')"
+              @click="updateOrderStatus(order.orderNo, 'completed', order.status)"
             >
               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
               完成
@@ -225,7 +225,7 @@
             <button
               v-if="order.status === 'pending'"
               class="btn-danger"
-              @click="updateOrderStatus(order.orderNo, 'failed')"
+              @click="updateOrderStatus(order.orderNo, 'failed', order.status)"
             >
               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
               失败
@@ -309,7 +309,7 @@
               </div>
               <div class="detail-item">
                 <label>购买时间：</label>
-                <span>{{ selectedOrder.createTime }}</span>
+                <span>{{ formatBackendDate(selectedOrder.createTime) }}</span>
               </div>
               <div class="detail-item">
                 <label>订单状态：</label>
@@ -366,10 +366,6 @@
             </div>
           </div>
 
-          <div class="detail-section" v-if="selectedOrder.remark">
-            <h4>备注信息</h4>
-            <p class="remark">{{ selectedOrder.remark }}</p>
-          </div>
         </div>
 
         <div class="modal-actions">
@@ -403,15 +399,6 @@
               <option value="failed">已失败</option>
             </select>
           </div>
-          <div class="form-group">
-            <label>备注</label>
-            <textarea
-              v-model="statusUpdateForm.remark"
-              rows="3"
-              placeholder="请输入更新原因或备注"
-              class="form-textarea"
-            ></textarea>
-          </div>
         </div>
 
         <div class="modal-actions">
@@ -429,6 +416,7 @@
 import { ref, reactive, onMounted, computed } from 'vue'
 import { orderApi } from '../services/api'
 import { copyToClipboard } from '../utils/clipboard.js'
+import { formatBackendDate } from '../utils/parseDate.js'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import logger from '../utils/logger'
 import { trapFocus } from '../utils/trapFocus.js'
@@ -463,9 +451,10 @@ const pagination = reactive({
 })
 
 // 状态更新表单
+// 注：后端 UpdateOrderStatusRequest 仅接受 orderNo/status，无 remark 字段，
+// 此前收集的备注会被静默丢弃，已移除备注输入避免"已记录"假象
 const statusUpdateForm = reactive({
-  status: '',
-  remark: ''
+  status: ''
 })
 
 // 统计数据（从后端 /orders/stats 接口获取）
@@ -650,19 +639,30 @@ const copyCardKey = async (key) => {
 // 显示状态更新对话框
 const showStatusUpdateDialog = () => {
   statusUpdateForm.status = ''
-  statusUpdateForm.remark = ''
   statusUpdateDialogVisible.value = true
 }
 
 // 更新订单状态
-const updateOrderStatus = async (orderId, status, remark = '') => {
+const updateOrderStatus = async (orderId, status, currentStatus) => {
   try {
     await ElMessageBox.confirm(`确定要将订单状态更新为"${getStatusText(status)}"吗？`, '确认操作', { type: 'warning' })
   } catch { return }
-  
+
+  // M10：已取消（超时）订单补发——须管理员显式确认已核实网关实际收款
+  let redeliver = false
+  if (status === 'completed' && currentStatus === 'cancelled') {
+    try {
+      await ElMessageBox.confirm(
+        '该订单已超时取消。补发前请先在支付网关核实该订单实际已收款，确认后将生成卡密并标记完成。是否继续补发？',
+        '补发确认', { type: 'warning', confirmButtonText: '已核实收款，补发', cancelButtonText: '取消' }
+      )
+      redeliver = true
+    } catch { return }
+  }
+
   try {
     updating.value = true
-    const response = await orderApi.updateOrderStatus(orderId, status)
+    const response = await orderApi.updateOrderStatus(orderId, status, redeliver)
     if (response.success) {
       showToast(response.message, 'success')
       getOrders() // 刷新列表
@@ -688,7 +688,7 @@ const confirmStatusUpdate = () => {
   updateOrderStatus(
     selectedOrder.value.orderNo,
     statusUpdateForm.status,
-    statusUpdateForm.remark
+    selectedOrder.value.status
   )
 }
 
@@ -1358,17 +1358,6 @@ onMounted(() => {
   background: #1d4ed8;
 }
 
-.remark {
-  background: #f9fafb;
-  padding: 0.85rem;
-  border-radius: 4px;
-  margin: 0;
-  color: #4b5563;
-  font-size: 0.875rem;
-  line-height: 1.5;
-  border: 1px solid #eee;
-}
-
 .form-group {
   margin-bottom: 1rem;
 }
@@ -1379,23 +1368,6 @@ onMounted(() => {
   font-weight: 600;
   color: #374151;
   font-size: 0.875rem;
-}
-
-.form-textarea {
-  width: 100%;
-  padding: 0.5rem 0.65rem;
-  border: 1px solid #d1d5db;
-  border-radius: 4px;
-  font-size: 0.875rem;
-  box-sizing: border-box;
-  resize: vertical;
-  font-family: inherit;
-}
-
-.form-textarea:focus {
-  outline: none;
-  border-color: #2563eb;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
 }
 
 .modal-actions {

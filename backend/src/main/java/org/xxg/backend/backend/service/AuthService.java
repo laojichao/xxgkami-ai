@@ -7,6 +7,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import org.xxg.backend.backend.dto.*;
 import org.xxg.backend.backend.entity.*;
 import org.xxg.backend.backend.exception.BusinessException;
@@ -20,6 +22,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 认证服务 - 处理用户/管理员的登录、注册、验证码和令牌刷新等认证相关业务逻辑
@@ -66,10 +69,27 @@ public class AuthService {
     /**
      * Refresh token 复用检测的宽限期（秒）。
      * <p>轮换后旧 refresh token 在此窗口内被再次提交视为客户端并发重试
-     * （响应丢失重发、多请求竞速等），放行并签发新令牌；超出窗口的复用
-     * 判定为令牌盗用，吊销全部会话。</p>
+     * （响应丢失重发、多请求竞速等），幂等返回最近一次轮换已签发的同一令牌对
+     * （不再轮换、不重置计时）；超出窗口的复用判定为令牌盗用，吊销全部会话。</p>
      */
     private static final int REFRESH_REUSE_GRACE_SECONDS = 60;
+
+    /**
+     * 宽限期幂等重放缓存：key = "role:username"，value = 最近一次轮换签发的明文令牌对。
+     * <p>安全修复（H2）：旧实现对宽限期内的每次重放都重新签发新令牌并重置宽限计时，
+     * 攻击者持有上一代令牌即可以 &lt;60 秒节奏持续刷新，使被盗会话无限续命、
+     * REUSE_DETECTED 永不触发。现改为幂等返回同一令牌对，使并发双方收敛到同一 current，
+     * 任何一方下一次正常轮换都会使对方令牌落入 previous，宽限期外复用即触发吊销。</p>
+     * <p>单实例内存实现（与当前单实例部署形态一致）；多实例部署需会话粘滞或共享缓存。
+     * 缓存缺失（重启/淘汰）时 fail-closed：要求重新登录，不签发令牌。</p>
+     */
+    private final Cache<String, IssuedTokenPair> graceReplayCache = Caffeine.newBuilder()
+            .maximumSize(10_000)
+            .expireAfterWrite(REFRESH_REUSE_GRACE_SECONDS, TimeUnit.SECONDS)
+            .build();
+
+    /** 最近一次轮换签发的明文令牌对（宽限期内短暂缓存，用于并发重试返回同一结果） */
+    private record IssuedTokenPair(String accessToken, String refreshToken, String refreshHash) {}
 
     private final AdminRepository adminRepository;
     private final UserRepository userRepository;
@@ -132,13 +152,21 @@ public class AuthService {
             throw new BusinessException("用户名或密码错误");
         }
 
+        // TOTP 二次验证。
+        // 安全修复（M1）：TOTP 失败同样计入锁定计数（独立事务提交），且全部因子通过后才重置密码失败计数。
+        // 旧实现在 TOTP 校验前就重置密码失败计数，TOTP 失败不计数、不锁定，
+        // 已知密码的攻击者可借助代理池无限爆破 6 位验证码。
+        if (Boolean.TRUE.equals(admin.getTotpEnabled())) {
+            try {
+                verifyTotpCode(admin.getTotpSecret(), request.getTotpCode(), "admin:" + admin.getUsername());
+            } catch (BusinessException e) {
+                recordLoginFailureInNewTransaction(admin, "admin");
+                throw e;
+            }
+        }
+
         resetLoginFailures(admin.getFailedLoginAttempts(), admin.getLockTime(),
                 (attempts, lockTime) -> { admin.setFailedLoginAttempts(attempts); admin.setLockTime(lockTime); });
-
-        // TOTP 二次验证
-        if (Boolean.TRUE.equals(admin.getTotpEnabled())) {
-            verifyTotpCode(admin.getTotpSecret(), request.getTotpCode());
-        }
 
         // 生成并存储 Token
         String accessToken = jwtUtil.generateAccessToken(admin.getUsername(), "admin");
@@ -147,6 +175,7 @@ public class AuthService {
         // （仅要求重新登录），而非 GRACE_REPLAY（会误放行过期会话的重放）
         admin.setPreviousRefreshToken(null);
         admin.setRefreshRotatedAt(null);
+        graceReplayCache.invalidate("admin:" + admin.getUsername());
         storeHashedTokens(accessToken, refreshToken,
                 t -> admin.setAccessToken(t), t -> admin.setRefreshToken(t),
                 () -> { admin.setLastLogin(LocalDateTime.now()); adminRepository.save(admin); });
@@ -194,6 +223,7 @@ public class AuthService {
         // （仅要求重新登录），而非 GRACE_REPLAY（会误放行过期会话的重放）
         user.setPreviousRefreshToken(null);
         user.setRefreshRotatedAt(null);
+        graceReplayCache.invalidate("user:" + user.getUsername());
         storeHashedTokens(accessToken, refreshToken,
                 t -> user.setAccessToken(t), t -> user.setRefreshToken(t),
                 () -> {
@@ -266,13 +296,18 @@ public class AuthService {
         }
     }
 
-    /** 验证 TOTP 验证码 */
-    private void verifyTotpCode(String encryptedSecret, String totpCode) {
+    /**
+     * 验证 TOTP 验证码（带一次性消费防护）。
+     * <p>安全修复（M1）：使用 verifyCodeOnce 记录已消费时间窗口，同一验证码在 ±1 容差窗口内不可重放。</p>
+     *
+     * @param accountKey 账号标识（如 "admin:username"），登录/启用/禁用端点共用同一计数空间
+     */
+    private void verifyTotpCode(String encryptedSecret, String totpCode, String accountKey) {
         if (totpCode == null || totpCode.isBlank()) {
             throw new BusinessException("请输入 TOTP 验证码");
         }
         String decryptedSecret = totpService.decryptSecret(encryptedSecret);
-        if (!totpService.verifyCode(decryptedSecret, totpCode)) {
+        if (!totpService.verifyCodeOnce(accountKey, decryptedSecret, totpCode)) {
             throw new BusinessException("TOTP 验证码错误");
         }
     }
@@ -449,6 +484,82 @@ public class AuthService {
         }
     }
 
+    /** M5：社交绑定是否强制要求网关 HMAC 证明（默认 false 兼容现有网关） */
+    @org.springframework.beans.factory.annotation.Value("${oauth.bind-proof-required:false}")
+    private boolean bindProofRequired;
+
+    /**
+     * M5：验证社交绑定证明（bindProof），防止预绑定攻击。
+     * <p>此前 /user/social/bind 仅凭裸 socialUid 即可绑定，攻击者可抢先绑定
+     * 受害者社交账号。证明格式与 registerToken 一致：timestamp.nonce.signature，
+     * signature = hex(HmacSHA256(secret, username|socialType|socialUid|timestamp|nonce))，
+     * 由 OAuth 网关在回调跳转前签发；nonce 一次性消费（oauth_states 唯一约束，
+     * REQUIRES_NEW 独立事务立即提交，防并发重放）。</p>
+     * <p>兼容策略：携带证明时始终验签；未携带时按 oauth.bind-proof-required
+     * 开关决定（默认 false 兼容现有网关，生产对接完成后建议开启）。</p>
+     */
+    public void verifyBindProof(String username, String socialType, String socialUid, String bindProof) {
+        if (bindProof == null || bindProof.isBlank()) {
+            if (bindProofRequired) {
+                throw new BusinessException("缺少社交绑定证明，请从第三方登录入口重新进入");
+            }
+            return;
+        }
+        if (oauthRegisterTokenSecret == null || oauthRegisterTokenSecret.isBlank()) {
+            throw new BusinessException("绑定证明验证未启用，请联系管理员配置 OAUTH_REGISTER_TOKEN_SECRET");
+        }
+        String[] parts = bindProof.split("\\.");
+        if (parts.length != 3) {
+            throw new BusinessException("绑定证明格式无效");
+        }
+        String timestampStr = parts[0];
+        String nonce = parts[1];
+        String signature = parts[2];
+        if (!timestampStr.matches("\\d{1,13}") || nonce.length() != 36
+                || !nonce.matches("[0-9a-fA-F-]{36}")) {
+            throw new BusinessException("绑定证明格式无效");
+        }
+        long issuedAt;
+        try {
+            issuedAt = Long.parseLong(timestampStr);
+        } catch (NumberFormatException e) {
+            throw new BusinessException("绑定证明格式无效");
+        }
+        long now = System.currentTimeMillis();
+        long ttlMs = OAUTH_REGISTER_TOKEN_TTL_MINUTES * 60_000L;
+        if (issuedAt > now + 120_000L || now - issuedAt > ttlMs) {
+            throw new BusinessException("绑定证明已过期，请从第三方登录入口重新进入");
+        }
+        String expected;
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(
+                    oauthRegisterTokenSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] sig = mac.doFinal((username + "|" + socialType + "|" + socialUid + "|" + timestampStr + "|" + nonce)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(sig.length * 2);
+            for (byte b : sig) sb.append(String.format("%02x", b));
+            expected = sb.toString();
+        } catch (Exception e) {
+            throw new BusinessException("绑定证明验证失败");
+        }
+        if (!MessageDigest.isEqual(
+                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                signature.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            log.warn("social-bind 绑定证明验签失败 username={}", username);
+            throw new BusinessException("绑定证明无效，请从第三方登录入口重新进入");
+        }
+        OAuthState consumed = new OAuthState();
+        consumed.setState(nonce);
+        consumed.setExpireTime(LocalDateTime.now().plusMinutes(OAUTH_REGISTER_TOKEN_TTL_MINUTES));
+        try {
+            transactionTemplate.executeWithoutResult(status ->
+                    oauthStateRepository.save(consumed));
+        } catch (org.springframework.dao.DataIntegrityViolationException e) {
+            throw new BusinessException("绑定证明已使用，请从第三方登录入口重新进入");
+        }
+    }
+
     /**
      * 校验新用户名格式与保留字。
      * <p>禁止与管理员用户名相同：部分按用户名跨表查询管理员的管理端点
@@ -566,6 +677,7 @@ public class AuthService {
                 admin.setRefreshRotatedAt(null);
                 adminRepository.save(admin);
                 jwtRequestFilter.invalidateAccountCache(username, "admin");
+                graceReplayCache.invalidate("admin:" + username);
                 throw new BusinessException("检测到异常登录活动，请重新登录");
             }
             if (state == RotationState.INVALID) {
@@ -577,16 +689,36 @@ public class AuthService {
                     && admin.getLockTime().plusMinutes(15).isAfter(LocalDateTime.now())) {
                 throw new BusinessException("账号已被锁定，请稍后再试");
             }
+            // 安全修复（H1）：未改初始密码的管理员禁止通过刷新延续会话
+            if (Boolean.TRUE.equals(admin.getMustChangePassword())) {
+                throw new BusinessException("请先修改初始密码后再继续使用系统");
+            }
 
-            String newAccessToken = jwtUtil.generateAccessToken(username, role);
-            String newRefreshToken = jwtUtil.generateRefreshToken(username, role);
+            String newAccessToken;
+            String newRefreshToken;
+            if (state == RotationState.GRACE_REPLAY) {
+                // 安全修复（H2）：宽限期内幂等重放——返回最近一次轮换已签发的同一令牌对，
+                // 不轮换、不重置计时（详见 graceReplayCache 注释）
+                IssuedTokenPair cached = graceReplayCache.getIfPresent("admin:" + username);
+                if (cached == null || !cached.refreshHash().equals(admin.getRefreshToken())) {
+                    // 缓存缺失（重启/淘汰）或已存在更新的轮换：fail-closed，要求重新登录
+                    throw new BusinessException("Refresh token 已失效，请重新登录");
+                }
+                newAccessToken = cached.accessToken();
+                newRefreshToken = cached.refreshToken();
+            } else {
+                newAccessToken = jwtUtil.generateAccessToken(username, role);
+                newRefreshToken = jwtUtil.generateRefreshToken(username, role);
 
-            // 轮换：当前哈希移入 previous（供宽限期内的并发重试识别），记录轮换时间
-            admin.setAccessToken(hashToken(newAccessToken));
-            admin.setPreviousRefreshToken(admin.getRefreshToken());
-            admin.setRefreshToken(hashToken(newRefreshToken));
-            admin.setRefreshRotatedAt(LocalDateTime.now());
-            adminRepository.save(admin);
+                // 轮换：当前哈希移入 previous（供宽限期内的并发重试识别），记录轮换时间
+                admin.setAccessToken(hashToken(newAccessToken));
+                admin.setPreviousRefreshToken(admin.getRefreshToken());
+                admin.setRefreshToken(hashToken(newRefreshToken));
+                admin.setRefreshRotatedAt(LocalDateTime.now());
+                adminRepository.save(admin);
+                graceReplayCache.put("admin:" + username,
+                        new IssuedTokenPair(newAccessToken, newRefreshToken, hashToken(newRefreshToken)));
+            }
 
             Map<String, Object> userInfo = new HashMap<>();
             userInfo.put("username", username);
@@ -611,6 +743,7 @@ public class AuthService {
                 user.setRefreshRotatedAt(null);
                 userRepository.save(user);
                 jwtRequestFilter.invalidateAccountCache(username, "user");
+                graceReplayCache.invalidate("user:" + username);
                 throw new BusinessException("检测到异常登录活动，请重新登录");
             }
             if (state == RotationState.INVALID) {
@@ -626,15 +759,31 @@ public class AuthService {
                 throw new BusinessException("账号已被锁定，请稍后再试");
             }
 
-            String newAccessToken = jwtUtil.generateAccessToken(username, role);
-            String newRefreshToken = jwtUtil.generateRefreshToken(username, role);
+            String newAccessToken;
+            String newRefreshToken;
+            if (state == RotationState.GRACE_REPLAY) {
+                // 安全修复（H2）：宽限期内幂等重放——返回最近一次轮换已签发的同一令牌对，
+                // 不轮换、不重置计时（详见 graceReplayCache 注释）
+                IssuedTokenPair cached = graceReplayCache.getIfPresent("user:" + username);
+                if (cached == null || !cached.refreshHash().equals(user.getRefreshToken())) {
+                    // 缓存缺失（重启/淘汰）或已存在更新的轮换：fail-closed，要求重新登录
+                    throw new BusinessException("Refresh token 已失效，请重新登录");
+                }
+                newAccessToken = cached.accessToken();
+                newRefreshToken = cached.refreshToken();
+            } else {
+                newAccessToken = jwtUtil.generateAccessToken(username, role);
+                newRefreshToken = jwtUtil.generateRefreshToken(username, role);
 
-            // 轮换：当前哈希移入 previous（供宽限期内的并发重试识别），记录轮换时间
-            user.setAccessToken(hashToken(newAccessToken));
-            user.setPreviousRefreshToken(user.getRefreshToken());
-            user.setRefreshToken(hashToken(newRefreshToken));
-            user.setRefreshRotatedAt(LocalDateTime.now());
-            userRepository.save(user);
+                // 轮换：当前哈希移入 previous（供宽限期内的并发重试识别），记录轮换时间
+                user.setAccessToken(hashToken(newAccessToken));
+                user.setPreviousRefreshToken(user.getRefreshToken());
+                user.setRefreshToken(hashToken(newRefreshToken));
+                user.setRefreshRotatedAt(LocalDateTime.now());
+                userRepository.save(user);
+                graceReplayCache.put("user:" + username,
+                        new IssuedTokenPair(newAccessToken, newRefreshToken, hashToken(newRefreshToken)));
+            }
 
             Map<String, Object> userInfo = new HashMap<>();
             userInfo.put("username", username);
@@ -652,7 +801,7 @@ public class AuthService {
     private enum RotationState {
         /** 与当前存储哈希一致：正常刷新 */
         VALID,
-        /** 与上一代哈希一致且在宽限期内：并发重试，放行并签发新令牌 */
+        /** 与上一代哈希一致且在宽限期内：并发重试，幂等返回最近一次轮换已签发的令牌对 */
         GRACE_REPLAY,
         /** 与上一代哈希一致但超出宽限期：判定令牌盗用，需吊销全部会话 */
         REUSE_DETECTED,
@@ -667,7 +816,8 @@ public class AuthService {
      *   <li>{@link RotationState#VALID}：提交的是当前有效令牌，正常轮换</li>
      *   <li>{@link RotationState#GRACE_REPLAY}：提交的是上一代令牌且距最近轮换未超过
      *       {@link #REFRESH_REUSE_GRACE_SECONDS} 秒——典型场景为客户端并发发送多个
-     *       刷新请求、或首个响应在网络上丢失后重发。放行可避免正常用户被踢下线</li>
+     *       刷新请求、或首个响应在网络上丢失后重发。幂等返回最近一次轮换已签发的同一令牌对
+     *       （不再轮换），既避免正常用户被踢下线，也防止攻击者借节奏性重放无限延长宽限窗口</li>
      *   <li>{@link RotationState#REUSE_DETECTED}：上一代令牌在宽限期后再次出现——
      *       新令牌已被合法客户端持有并使用过一段时间，旧令牌不应再被任何一方持有，
      *       出现即视为泄露/盗用</li>
@@ -696,6 +846,14 @@ public class AuthService {
             return RotationState.REUSE_DETECTED;
         }
         return RotationState.INVALID;
+    }
+
+    /**
+     * 清除指定账号的宽限期幂等重放缓存。
+     * <p>登出/强制改密吊销会话时调用，避免吊销后残留可用的旧令牌对缓存。</p>
+     */
+    public void invalidateGraceReplayCache(String username, String role) {
+        graceReplayCache.invalidate(role + ":" + username);
     }
 
     /**

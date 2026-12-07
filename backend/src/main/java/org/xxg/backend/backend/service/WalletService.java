@@ -79,6 +79,13 @@ public class WalletService {
             created.setTotalConsume(BigDecimal.ZERO);
             return walletRepository.save(created);
         });
+        // L8：幂等键防重复入账——携带 orderNo 时，同一用户同一单号的充值只生效一次。
+        // 钱包行锁已串行化同用户的并发充值，锁内"查重+写入"即原子；双击/网络重试
+        // 命中已有流水时直接返回当前钱包状态，不再次加余额。orderNo 为空保持历史行为。
+        if (orderNo != null && !orderNo.isBlank()
+                && transactionRepository.findByUserIdAndOrderNoAndType(userId, orderNo, "recharge").isPresent()) {
+            return wallet;
+        }
         return doRecharge(wallet, userId, amount, description, orderNo);
     }
 
@@ -90,7 +97,13 @@ public class WalletService {
      */
     private Wallet doRecharge(Wallet wallet, Integer userId, BigDecimal amount,
                               String description, String orderNo) {
-        wallet.setBalance(safeAmount(wallet.getBalance()).add(amount));
+        // L8：累计余额上限防护——wallet.balance 为 decimal(10,2)，
+        // 单笔虽有 10 万上限，累计无上限时多次充值可溢出列精度导致 500/脏数据
+        BigDecimal newBalance = safeAmount(wallet.getBalance()).add(amount);
+        if (newBalance.compareTo(new BigDecimal("99999999.99")) > 0) {
+            throw new BusinessException("充值后余额超出上限（99,999,999.99）");
+        }
+        wallet.setBalance(newBalance);
         wallet.setTotalRecharge(safeAmount(wallet.getTotalRecharge()).add(amount));
         wallet.setUpdateTime(LocalDateTime.now());
         walletRepository.save(wallet);

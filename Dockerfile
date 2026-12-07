@@ -65,4 +65,6 @@ ENTRYPOINT ["tini", "--"]
 # 启动前把镜像内最新的前端产物同步到 /app/static（compose 中该路径挂载了
 # frontend_dist 命名卷）。Docker 命名卷只在首次创建时从镜像复制内容，
 # 镜像升级后卷里仍是旧前端——每次启动主动覆盖同步即可消除版本错配。
-CMD ["sh", "-c", "cp -a /app/static_build/. /app/static/ 2>/dev/null || true; exec java $JAVA_OPTS -jar app.jar"]
+# 同步失败必须显式报错退出（fail-fast）：此前 `2>/dev/null || true` 吞错，
+# 卷不可写时应用照常启动、nginx 却服务空目录/旧前端，故障被静默掩盖。
+CMD ["sh", "-c", "cp -a /app/static_build/. /app/static/ || { echo 'FATAL: failed to sync frontend assets to /app/static (check frontend_dist volume mount and permissions), aborting startup' >&2; exit 1; }; exec java $JAVA_OPTS -jar app.jar"]

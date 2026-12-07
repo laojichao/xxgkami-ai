@@ -452,16 +452,24 @@ const processExportData = (data) => {
       if (get('cardType', 'card_type') === 'time') {
         const expireTime = get('expireTime', 'expire_time')
         if (expireTime) {
-          const ms = new Date(expireTime).getTime() - Date.now()
-          if (ms <= 0) {
-            processed.remaining_time = '已过期'
+          // 必须经 parseBackendDate 解析：后端空格分隔格式在 Safari 下
+          // 裸 new Date() 返回 Invalid Date，剩余时间会算出 NaN
+          const endMs = parseBackendDate(expireTime).getTime()
+          if (!Number.isFinite(endMs)) {
+            processed.remaining_time = '-'
           } else {
-            const d = Math.floor(ms / 86400000)
-            const h = Math.floor((ms % 86400000) / 3600000)
-            const m = Math.floor((ms % 3600000) / 60000)
-            processed.remaining_time = d > 0 ? `${d}天${h}小时${m}分钟` : `${h}小时${m}分钟`
+            const ms = endMs - Date.now()
+            if (ms <= 0) {
+              processed.remaining_time = '已过期'
+            } else {
+              const d = Math.floor(ms / 86400000)
+              const h = Math.floor((ms % 86400000) / 3600000)
+              const m = Math.floor((ms % 3600000) / 60000)
+              processed.remaining_time = d > 0 ? `${d}天${h}小时${m}分钟` : `${h}小时${m}分钟`
+            }
           }
         } else {
+          // 时长卡改为"激活起算"后，未激活卡 expireTime 为 null
           processed.remaining_time = `${item.duration}天（未激活）`
         }
       } else {
@@ -684,7 +692,9 @@ const jumpToPage = () => {
 
 const formatDate = (dateString) => {
   if (!dateString) return '-'
-  return parseBackendDate(dateString).toLocaleString('zh-CN')
+  const d = parseBackendDate(dateString)
+  // 非法日期串降级为 '-'，避免导出 "Invalid Date"
+  return isNaN(d.getTime()) ? '-' : d.toLocaleString('zh-CN')
 }
 
 const getCardTypeText = (cardType) => {
@@ -751,13 +761,18 @@ const createKeys = () => {
 }
 
 const editKey = (key) => {
+  const cardType = key.cardType || key.card_type
+  // 用 ?? 而非 ||：remainingCount=0 是合法值，不能被兜底成 100；
+  // 时间卡的 totalCount/remainingCount 为 null，不得伪造 100（与创建路径契约对齐）
+  const totalCount = key.totalCount ?? key.total_count ?? null
+  const remainingCount = key.remainingCount ?? key.remaining_count ?? totalCount
   Object.assign(editingKey, {
     id: key.id,
     card_key: key.cardKey || key.card_key,
-    card_type: key.cardType || key.card_type,
+    card_type: cardType,
     duration: key.duration,
-    total_count: key.totalCount || key.total_count || 100,
-    remaining_count: key.remainingCount || key.remaining_count || key.totalCount || key.total_count || 100,
+    total_count: cardType === 'time' ? null : totalCount,
+    remaining_count: cardType === 'time' ? null : remainingCount,
     status: key.status,
     verify_method: key.verifyMethod || key.verify_method || 'web',
     encryption_type: key.encryptionType || key.encryption_type || 'advanced',
@@ -786,8 +801,10 @@ const updateKey = () => {
     cardKey: editingKey.card_key,
     cardType: editingKey.card_type,
     duration: editingKey.duration,
-    totalCount: editingKey.total_count,
-    remainingCount: editingKey.remaining_count,
+    // 与创建路径对齐：时间卡 totalCount/remainingCount 必须传 null，
+    // 后端 updateCard 对时间卡拒绝非空 totalCount；次数卡传实际值
+    totalCount: editingKey.card_type === 'time' ? null : editingKey.total_count,
+    remainingCount: editingKey.card_type === 'time' ? null : editingKey.remaining_count,
     verifyMethod: editingKey.verify_method,
     encryptionType: editingKey.encryption_type,
     allowReverify: editingKey.allow_reverify,

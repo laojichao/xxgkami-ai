@@ -115,11 +115,14 @@ public class RateLimitFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        String uri = request.getRequestURI();
+        // V1 修复：使用解码后的 servletPath（不含 context-path）匹配，
+        // 防止百分号编码 URI（如 /auth/user/logi%6E）绕过 endsWith 限流
+        String uri = request.getServletPath();
         String clientIp = getClientIp(request);
 
         // 登录接口限流：同一IP每分钟最多10次
-        if (uri.endsWith("/auth/admin/login") || uri.endsWith("/auth/user/login")) {
+        if (uri.endsWith("/auth/admin/login") || uri.endsWith("/auth/user/login")
+                || uri.endsWith("/auth/refresh")) {
             if (!tryAcquire(loginAttempts, clientIp, LOGIN_MAX_REQUESTS, LOGIN_WINDOW_SECONDS)) {
                 response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
                 response.setContentType("application/json;charset=UTF-8");
@@ -148,7 +151,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
                 || uri.endsWith("/auth/reset-code") || uri.endsWith("/auth/reset-password")
                 || uri.endsWith("/auth/totp/enable") || uri.endsWith("/auth/totp/disable")
                 || uri.endsWith("/auth/totp/setup")
-                || uri.endsWith("/auth/totp/disable-by-recovery")) {
+                || uri.endsWith("/auth/totp/disable-by-recovery")
+                || uri.endsWith("/auth/bind/validate")) {
             if (!tryAcquire(sensitiveAttempts, clientIp, SENSITIVE_MAX_REQUESTS, SENSITIVE_WINDOW_SECONDS)) {
                 response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
                 response.setContentType("application/json;charset=UTF-8");
@@ -160,7 +164,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
         // 公开接口限流：支付回调和卡密查询/解绑，防止卡密枚举和支付回调滥用
         if (uri.endsWith("/payment/notify")
                 || uri.endsWith("/public/cards/machine-bind/query")
-                || uri.endsWith("/public/cards/machine-bind/unbind")) {
+                || uri.endsWith("/public/cards/machine-bind/unbind")
+                // L4：oauth/state 每次调用写一行 DB，此前未限流可匿名刷库
+                || uri.endsWith("/auth/oauth/state")) {
             if (!tryAcquire(publicAttempts, clientIp, PUBLIC_MAX_REQUESTS, PUBLIC_WINDOW_SECONDS)) {
                 response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
                 response.setContentType("application/json;charset=UTF-8");

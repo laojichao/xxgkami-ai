@@ -78,7 +78,10 @@ public class ApiKeyService {
         if (enableCardEncryption != null) apiKey.setEnableCardEncryption(enableCardEncryption);
         if (requireMachineCode != null) apiKey.setRequireMachineCode(requireMachineCode);
         if (webhookConfig != null) apiKey.setWebhookConfig(webhookConfig);
-        if (machineSpecOnceConfig != null) apiKey.setMachineSpecOnceConfig(machineSpecOnceConfig);
+        // M9：一次性兑换校验尚未在发卡流程实现，配置入口禁用，避免"可配置但不生效"
+        if (machineSpecOnceConfig != null && !machineSpecOnceConfig.isBlank()) {
+            throw new BusinessException("机器码一次性兑换功能尚未实现，暂不支持配置");
+        }
         return apiKeyRepository.save(apiKey);
     }
 
@@ -165,7 +168,10 @@ public class ApiKeyService {
         if (enableCardEncryption != null) apiKey.setEnableCardEncryption(enableCardEncryption);
         if (requireMachineCode != null) apiKey.setRequireMachineCode(requireMachineCode);
         if (webhookConfig != null) apiKey.setWebhookConfig(webhookConfig);
-        if (machineSpecOnceConfig != null) apiKey.setMachineSpecOnceConfig(machineSpecOnceConfig);
+        // M9：一次性兑换校验尚未实现，配置入口禁用（存量配置保留但无效果，见报告说明）
+        if (machineSpecOnceConfig != null && !machineSpecOnceConfig.isBlank()) {
+            throw new BusinessException("机器码一次性兑换功能尚未实现，暂不支持配置");
+        }
         apiKey.setUpdateTime(LocalDateTime.now());
         return apiKeyRepository.save(apiKey);
     }

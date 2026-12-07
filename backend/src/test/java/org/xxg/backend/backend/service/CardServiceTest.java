@@ -91,6 +91,8 @@ class CardServiceTest {
         lenient().when(cryptoUtil.hmacSignWithStringKey(anyString(), anyString())).thenReturn("sign-data");
         // validateCardCipher 签名校验需要的 mock
         lenient().when(cardCipherRepository.findByCardHash("encrypted-key-123")).thenReturn(Optional.of(testCardCipher));
+        // V3 兜底重建：save 返回入参实体（mock 默认返回 null 会导致重建路径 NPE）
+        lenient().when(cardStatusRepository.save(any(CardStatus.class))).thenAnswer(inv -> inv.getArgument(0));
     }
 
     @Test
@@ -295,9 +297,9 @@ class CardServiceTest {
     @Test
     @DisplayName("停用卡密成功")
     void disableCard_Success() {
-        when(cardRepository.findById(1)).thenReturn(Optional.of(testCard));
+        when(cardRepository.findByIdForUpdate(1)).thenReturn(Optional.of(testCard));
         when(cardRepository.save(any(Card.class))).thenReturn(testCard);
-        when(cardStatusRepository.findByCardHash("encrypted-key-123"))
+        when(cardStatusRepository.findByCardHashForUpdate("encrypted-key-123"))
                 .thenReturn(Optional.of(testCardStatus));
 
         cardService.disableCard(1);
@@ -311,9 +313,9 @@ class CardServiceTest {
     void enableCard_Success() {
         testCard.setStatus(2); // 已停用
         testCard.setUseTime(LocalDateTime.now()); // 有使用记录
-        when(cardRepository.findById(1)).thenReturn(Optional.of(testCard));
+        when(cardRepository.findByIdForUpdate(1)).thenReturn(Optional.of(testCard));
         when(cardRepository.save(any(Card.class))).thenReturn(testCard);
-        when(cardStatusRepository.findByCardHash("encrypted-key-123"))
+        when(cardStatusRepository.findByCardHashForUpdate("encrypted-key-123"))
                 .thenReturn(Optional.of(testCardStatus));
 
         cardService.enableCard(1);
@@ -326,19 +328,21 @@ class CardServiceTest {
     @DisplayName("解绑机器码成功")
     void unbindMachineCode_Success() {
         testCard.setMachineCode("machine-001");
-        when(cardRepository.findById(1)).thenReturn(Optional.of(testCard));
+        testCard.setUnbindCount(2);
+        when(cardRepository.findByIdForUpdate(1)).thenReturn(Optional.of(testCard));
         when(cardRepository.save(any(Card.class))).thenReturn(testCard);
 
         cardService.unbindMachineCode(1);
 
         assertNull(testCard.getMachineCode());
+        assertEquals(0, testCard.getUnbindCount()); // M11：管理员解绑重置自助配额
     }
 
     @Test
     @DisplayName("解绑机器码失败 - 已停用的卡密不能解绑")
     void unbindMachineCode_DisabledCard_ThrowsException() {
         testCard.setStatus(2); // 已停用
-        when(cardRepository.findById(1)).thenReturn(Optional.of(testCard));
+        when(cardRepository.findByIdForUpdate(1)).thenReturn(Optional.of(testCard));
 
         assertThrows(BusinessException.class, () -> cardService.unbindMachineCode(1));
     }
@@ -346,7 +350,7 @@ class CardServiceTest {
     @Test
     @DisplayName("删除卡密成功")
     void deleteCard_Success() {
-        when(cardRepository.findById(1)).thenReturn(Optional.of(testCard));
+        when(cardRepository.findByIdForUpdate(1)).thenReturn(Optional.of(testCard));
         when(cardCipherRepository.findByCardHash("encrypted-key-123"))
                 .thenReturn(Optional.of(new CardCipher()));
         when(cardStatusRepository.findByCardHash("encrypted-key-123"))
@@ -450,7 +454,8 @@ class CardServiceTest {
     @Test
     @DisplayName("更新卡密失败 - 剩余次数不能大于总次数")
     void updateCard_RemainingCountGreaterThanTotalCount_ThrowsException() {
-        when(cardRepository.findById(1)).thenReturn(Optional.of(testCard));
+        testCard.setCardType(Card.CardType.count);
+        when(cardRepository.findByIdForUpdate(1)).thenReturn(Optional.of(testCard));
 
         assertThrows(BusinessException.class,
                 () -> cardService.updateCard(1, Map.of("totalCount", 10, "remainingCount", 20)));
@@ -482,5 +487,77 @@ class CardServiceTest {
         cardService.verifyCard("TEST-XXXX-YYYY-ZZZZ", "machine-001", null, "203.0.113.7");
 
         assertEquals("203.0.113.7", testCard.getIpAddress());
+    }
+
+    @Test
+    @DisplayName("H3 - 时长卡首次验证激活起算：写入 now+duration 到期时间")
+    void verifyCard_TimeCard_FirstUse_ActivatesExpireTime() {
+        testCard.setDuration(30);
+        testCardStatus.setExpireTime(null); // 未激活
+        when(cardRepository.findByCardKeyForUpdate("TEST-XXXX-YYYY-ZZZZ"))
+                .thenReturn(Optional.of(testCard));
+        when(cardStatusRepository.findByCardHashForUpdate("encrypted-key-123"))
+                .thenReturn(Optional.of(testCardStatus));
+        when(cardRepository.save(any(Card.class))).thenReturn(testCard);
+
+        Map<String, Object> result = cardService.verifyCard("TEST-XXXX-YYYY-ZZZZ", "machine-001", null);
+
+        assertTrue((Boolean) result.get("success"));
+        assertNotNull(testCard.getExpireTime());
+        assertTrue(testCard.getExpireTime().isAfter(LocalDateTime.now().plusDays(29)));
+        assertEquals(testCard.getExpireTime(), testCardStatus.getExpireTime());
+        assertNotNull(result.get("expire_time"));
+    }
+
+    @Test
+    @DisplayName("H4 - allowReverify=false 的次数卡仍可继续扣次（开关仅约束时长卡）")
+    void verifyCard_CountCard_AllowReverifyFalse_StillDecrements() {
+        testCard.setCardType(Card.CardType.count);
+        testCard.setAllowReverify(false);
+        testCard.setStatus(1); // 已使用
+        testCard.setMachineCode("machine-001");
+        testCardStatus.setTotalCount(100);
+        testCardStatus.setRemainCount(50);
+        when(cardRepository.findByCardKeyForUpdate("TEST-XXXX-YYYY-ZZZZ"))
+                .thenReturn(Optional.of(testCard));
+        when(cardStatusRepository.findByCardHashForUpdate("encrypted-key-123"))
+                .thenReturn(Optional.of(testCardStatus));
+        when(cardRepository.save(any(Card.class))).thenReturn(testCard);
+
+        Map<String, Object> result = cardService.verifyCard("TEST-XXXX-YYYY-ZZZZ", "machine-001", null);
+
+        assertTrue((Boolean) result.get("success"));
+        assertEquals(49, testCardStatus.getRemainCount());
+    }
+
+    @Test
+    @DisplayName("M11 - 自助解绑超过 3 次上限被拒绝")
+    void selfUnbind_ExhaustedQuota_ThrowsException() {
+        testCard.setAllowSelfUnbind(true);
+        testCard.setMachineCode("machine-001");
+        testCard.setUnbindCount(3);
+        when(cardRepository.findByCardKeyForUpdate("TEST-XXXX-YYYY-ZZZZ"))
+                .thenReturn(Optional.of(testCard));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> cardService.selfUnbindMachineCode("TEST-XXXX-YYYY-ZZZZ", "machine-001"));
+        assertTrue(ex.getMessage().contains("次数已用完"));
+        assertEquals("machine-001", testCard.getMachineCode()); // 未解绑
+    }
+
+    @Test
+    @DisplayName("H3 - 生成时长卡不再固定到期时间（激活前 expireTime 为 null）")
+    void generateCard_TimeCard_ExpireTimeNullUntilActivation() {
+        when(cardCipherRepository.save(any(CardCipher.class))).thenReturn(new CardCipher());
+        when(cardRepository.save(any(Card.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        cardService.generateCard("time", 30, null, "admin", 1, "admin", "web", 30, null);
+
+        org.mockito.ArgumentCaptor<Card> captor = org.mockito.ArgumentCaptor.forClass(Card.class);
+        verify(cardRepository).save(captor.capture());
+        assertNull(captor.getValue().getExpireTime());
+        org.mockito.ArgumentCaptor<CardStatus> statusCaptor = org.mockito.ArgumentCaptor.forClass(CardStatus.class);
+        verify(cardStatusRepository).save(statusCaptor.capture());
+        assertNull(statusCaptor.getValue().getExpireTime());
     }
 }

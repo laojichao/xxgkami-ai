@@ -304,6 +304,7 @@ public class AuthController {
                     .map(a -> a.getAuthority().replace("ROLE_", "").toLowerCase())
                     .orElse("user");
             jwtRequestFilter.invalidateAccountCache(username, role);
+            authService.invalidateGraceReplayCache(username, role);
         }
         // 清除客户端 httpOnly Cookie
         clearTokenCookies(response, servletRequest);
@@ -343,6 +344,8 @@ public class AuthController {
             info.put("avatar", "");
             info.put("role", "admin");
             info.put("totpEnabled", Boolean.TRUE.equals(admin.getTotpEnabled()));
+            // 安全修复（H1）：返回强制改密标记，页面刷新后前端仍能弹出强制改密弹窗
+            info.put("mustChangePassword", Boolean.TRUE.equals(admin.getMustChangePassword()));
             return ResponseEntity.ok(ApiResponse.ok(info));
         }
         throw new BusinessException("用户不存在");
@@ -366,6 +369,11 @@ public class AuthController {
         Admin admin = adminRepository.findByUsername(username)
                 .orElseThrow(() -> new BusinessException("管理员不存在"));
         if (request.getEmail() != null && !request.getEmail().isBlank()) {
+            // 安全修复（M4）：修改邮箱须当前密码重认证——邮箱是恢复码的投递通道，
+            // 失窃会话若无密码即可改邮箱，可接收恢复码进而拆除 2FA
+            if (request.getPassword() == null || !passwordUtil.matches(request.getPassword(), admin.getPassword())) {
+                throw new BusinessException("密码错误，无法修改邮箱");
+            }
             admin.setEmail(request.getEmail());
         }
         adminRepository.save(admin);
@@ -407,6 +415,7 @@ public class AuthController {
         admin.setRefreshRotatedAt(null);
         adminRepository.save(admin);
         jwtRequestFilter.invalidateAccountCache(admin.getUsername(), "admin");
+        authService.invalidateGraceReplayCache(admin.getUsername(), "admin");
         return ResponseEntity.ok(ApiResponse.ok("密码修改成功，请重新登录"));
     }
 
@@ -446,11 +455,13 @@ public class AuthController {
      * 同名普通用户调用可给真实管理员强启攻击者已知的 TOTP。</p>
      *
      * @param auth 当前认证信息
+     * @param body 请求体（须携带当前密码 password 重认证）
      * @return 包含 secret 和 qrCode 的结果
      */
     @PreAuthorize("hasRole('ADMIN')")
     @PostMapping("/totp/setup")
-    public ResponseEntity<ApiResponse<Map<String, String>>> setupTotp(Authentication auth) {
+    public ResponseEntity<ApiResponse<Map<String, String>>> setupTotp(Authentication auth,
+                                                                      @RequestBody(required = false) Map<String, String> body) {
         if (auth == null) return ResponseEntity.status(401).body(ApiResponse.error("未登录"));
         String username = auth.getName();
         Admin admin = adminRepository.findByUsername(username)
@@ -458,6 +469,12 @@ public class AuthController {
         // 防止已启用 TOTP 的管理员被重置密钥
         if (Boolean.TRUE.equals(admin.getTotpEnabled())) {
             throw new BusinessException("TOTP 已启用，请先禁用后再重新配置");
+        }
+        // 安全修复（M4）：敏感操作须重认证——仅凭 ADMIN 会话不足以初始化 TOTP，
+        // 否则失窃的短期 access token 可把 TOTP 绑到攻击者设备，永久锁死真实管理员
+        String password = body == null ? null : body.get("password");
+        if (password == null || !passwordUtil.matches(password, admin.getPassword())) {
+            throw new BusinessException("密码错误，无法配置 TOTP");
         }
         String secret = totpService.generateSecret();
         admin.setTotpSecret(totpService.encryptSecret(secret));
@@ -487,7 +504,8 @@ public class AuthController {
             throw new BusinessException("请先设置 TOTP");
         }
         String decryptedSecret = totpService.decryptSecret(admin.getTotpSecret());
-        if (!totpService.verifyCode(decryptedSecret, request.getCode())) {
+        // 安全修复（M1）：一次性消费，同一验证码在容差窗口内不可重放
+        if (!totpService.verifyCodeOnce("admin:" + username, decryptedSecret, request.getCode())) {
             throw new BusinessException("验证码错误");
         }
         admin.setTotpEnabled(true);
@@ -514,7 +532,8 @@ public class AuthController {
             throw new BusinessException("TOTP 未启用");
         }
         String decryptedSecret = totpService.decryptSecret(admin.getTotpSecret());
-        if (!totpService.verifyCode(decryptedSecret, request.getCode())) {
+        // 安全修复（M1）：一次性消费，同一验证码在容差窗口内不可重放
+        if (!totpService.verifyCodeOnce("admin:" + username, decryptedSecret, request.getCode())) {
             throw new BusinessException("验证码错误");
         }
         admin.setTotpEnabled(false);
@@ -537,12 +556,18 @@ public class AuthController {
     @PreAuthorize("hasRole('ADMIN')")
     @PostMapping("/totp/recovery-code")
     @Transactional
-    public ResponseEntity<ApiResponse<Map<String, Object>>> sendRecoveryCode(Authentication auth) {
+    public ResponseEntity<ApiResponse<Map<String, Object>>> sendRecoveryCode(Authentication auth,
+                                                                             @RequestBody(required = false) Map<String, String> body) {
         if (auth == null) return ResponseEntity.status(401).body(ApiResponse.error("未登录"));
         Admin admin = adminRepository.findByUsername(auth.getName())
                 .orElseThrow(() -> new BusinessException("管理员不存在"));
         if (!Boolean.TRUE.equals(admin.getTotpEnabled())) {
             throw new BusinessException("TOTP 未启用，无需生成恢复码");
+        }
+        // 安全修复（M4）：生成恢复码须当前密码重认证——恢复码可拆除 2FA，仅凭会话不足以授权
+        String password = body == null ? null : body.get("password");
+        if (password == null || !passwordUtil.matches(password, admin.getPassword())) {
+            throw new BusinessException("密码错误，无法生成恢复码");
         }
         // 生成 8 个恢复码
         List<String> codes = new ArrayList<>();
@@ -768,6 +793,10 @@ public class AuthController {
                 || ua.contains("okhttp") || ua.contains("xxgkami");
     }
 
+    /** L1：可信代理 IP（与限流同源配置），仅这些来源的 X-Forwarded-Proto 被信任 */
+    @org.springframework.beans.factory.annotation.Value("${rate-limit.trusted-proxies:127.0.0.1,0:0:0:0:0:0:0:1}")
+    private java.util.Set<String> trustedProxies;
+
     /**
      * 将 access_token 和 refresh_token 写入 httpOnly Cookie。
      * <p>Cookie 属性说明：</p>
@@ -811,9 +840,13 @@ public class AuthController {
      * 后端据此识别代理后的真实协议；直连时回退 request.isSecure()。</p>
      */
     private boolean isSecureRequest(HttpServletRequest request) {
-        String forwardedProto = request.getHeader("X-Forwarded-Proto");
-        if (forwardedProto != null && !forwardedProto.isBlank()) {
-            return "https".equalsIgnoreCase(forwardedProto.trim());
+        // L1 修复：仅信任来自可信代理（与限流同源配置）的 X-Forwarded-Proto，
+        // 防止中间人注入 http 使 HTTPS 登录下发无 Secure 属性的 Cookie
+        if (trustedProxies != null && trustedProxies.contains(request.getRemoteAddr())) {
+            String forwardedProto = request.getHeader("X-Forwarded-Proto");
+            if (forwardedProto != null && !forwardedProto.isBlank()) {
+                return "https".equalsIgnoreCase(forwardedProto.trim());
+            }
         }
         return request.isSecure();
     }

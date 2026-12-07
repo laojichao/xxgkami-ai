@@ -21,6 +21,8 @@ import java.util.Base64;
 @Service
 public class TotpService {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TotpService.class);
+
     private static final String AES_ALGORITHM = "AES/GCM/NoPadding";
     private static final int GCM_TAG_LENGTH = 128;
     private static final int GCM_IV_LENGTH = 12;
@@ -38,6 +40,16 @@ public class TotpService {
      */
     @Value("${totp.encryption-key:}")
     private String totpEncryptionKey;
+
+    /** L7：未配置独立密钥时启动告警——默认部署中 TOTP 密文仍与 JWT 密钥耦合，
+     * 轮换 JWT_SECRET 会使全部已配置 TOTP 失效 */
+    @jakarta.annotation.PostConstruct
+    void warnKeyCoupling() {
+        if (totpEncryptionKey == null || totpEncryptionKey.isBlank()) {
+            log.warn("TOTP_ENCRYPTION_KEY 未配置：TOTP 密文加密密钥仍派生自 JWT_SECRET，"
+                    + "轮换 JWT_SECRET 将导致全部已启用 TOTP 失效，生产环境建议配置独立密钥");
+        }
+    }
 
     /** v2 密文版本前缀：标识由 TOTP_ENCRYPTION_KEY 派生密钥加密的密文 */
     private static final String V2_PREFIX = "v2:";
@@ -165,25 +177,89 @@ public class TotpService {
     }
 
     /**
-     * 生成TOTP密钥（20字节随机数的Base64编码）
-     * @return Base64编码的密钥字符串
+     * 生成TOTP密钥（20字节随机数的Base32编码，RFC 4648，无填充）。
+     * <p>安全修复（H5）：otpauth Key Uri 标准要求 secret 为 Base32；旧实现返回
+     * Base64（含小写字母与 +//=），标准验证器（Google Authenticator 等）按 Base32
+     * 解析会添加失败或解码出不同密钥，导致 2FA 静默不可用。20 字节恰好编码为
+     * 32 个 Base32 字符，无填充、URL 安全。</p>
+     * @return Base32编码的密钥字符串（大写 A-Z2-7，32字符）
      */
     public String generateSecret() {
         byte[] buffer = new byte[20];
         new SecureRandom().nextBytes(buffer);
-        return Base64.getEncoder().encodeToString(buffer);
+        return base32Encode(buffer);
+    }
+
+    /** RFC 4648 Base32 字母表（otpauth / Google Authenticator 标准） */
+    private static final String BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+    /**
+     * 解码 TOTP 密钥，兼容 Base32（新格式与历史明文）与 Base64（中间版本存量）。
+     * <p>判别规则：字符串完全由 Base32 字母表字符构成时按 Base32 解码，否则回退
+     * Base64。存量 Base64 密钥为 20 字节，其编码必含 '=' 填充（28 字符），不可能
+     * 完全由 Base32 字母表构成，因此不会误判——已启用的存量账号无需迁移即可继续验证。</p>
+     */
+    private static byte[] decodeSecret(String secret) {
+        String trimmed = secret.trim();
+        boolean pureBase32 = !trimmed.isEmpty();
+        for (int i = 0; i < trimmed.length(); i++) {
+            if (BASE32_ALPHABET.indexOf(Character.toUpperCase(trimmed.charAt(i))) < 0) {
+                pureBase32 = false;
+                break;
+            }
+        }
+        return pureBase32 ? base32Decode(trimmed) : Base64.getDecoder().decode(trimmed);
+    }
+
+    /** RFC 4648 Base32 编码（无填充；20 字节 → 恰好 32 字符） */
+    private static String base32Encode(byte[] data) {
+        StringBuilder sb = new StringBuilder((data.length * 8 + 4) / 5);
+        int buffer = 0;
+        int bits = 0;
+        for (byte b : data) {
+            buffer = (buffer << 8) | (b & 0xFF);
+            bits += 8;
+            while (bits >= 5) {
+                bits -= 5;
+                sb.append(BASE32_ALPHABET.charAt((buffer >> bits) & 0x1F));
+            }
+        }
+        if (bits > 0) {
+            sb.append(BASE32_ALPHABET.charAt((buffer << (5 - bits)) & 0x1F));
+        }
+        return sb.toString();
+    }
+
+    /** RFC 4648 Base32 解码（大小写不敏感，遇 '=' 填充即止） */
+    private static byte[] base32Decode(String encoded) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        int buffer = 0;
+        int bits = 0;
+        for (int i = 0; i < encoded.length(); i++) {
+            char c = encoded.charAt(i);
+            if (c == '=') break;
+            int idx = BASE32_ALPHABET.indexOf(Character.toUpperCase(c));
+            if (idx < 0) throw new IllegalArgumentException("非法 Base32 字符: " + c);
+            buffer = (buffer << 5) | idx;
+            bits += 5;
+            if (bits >= 8) {
+                bits -= 8;
+                out.write((buffer >> bits) & 0xFF);
+            }
+        }
+        return out.toByteArray();
     }
 
     /**
      * 根据密钥和时间步长生成TOTP验证码
      * 使用HmacSHA1算法，时间窗口为30秒
-     * @param secret Base64编码的密钥
+     * @param secret Base32编码的密钥（新格式）或Base64编码的密钥（历史存量）
      * @param timeStep 时间步长（当前毫秒数 / 30000）
      * @return 6位数字验证码
      * @throws Exception 密钥解码或HMAC计算失败时抛出
      */
     private String generateCodeForTimeStep(String secret, long timeStep) throws Exception {
-        byte[] key = Base64.getDecoder().decode(secret);
+        byte[] key = decodeSecret(secret);
         byte[] timeBytes = ByteBuffer.allocate(8).putLong(timeStep).array();
         Mac mac = Mac.getInstance("HmacSHA1");
         mac.init(new SecretKeySpec(key, "HmacSHA1"));
@@ -197,7 +273,7 @@ public class TotpService {
     /**
      * 根据密钥生成当前时间窗口的TOTP验证码
      * 使用HmacSHA1算法，时间窗口为30秒
-     * @param secret Base64编码的密钥
+     * @param secret Base32编码的密钥（新格式）或Base64编码的密钥（历史存量）
      * @return 6位数字验证码
      * @throws Exception 密钥解码或HMAC计算失败时抛出
      */
@@ -209,7 +285,7 @@ public class TotpService {
     /**
      * 验证TOTP验证码是否正确（RFC 6238兼容，±1窗口容差）
      * 检查当前时间窗口及前后各一个窗口，容忍轻微的时钟偏差
-     * @param secret Base64编码的密钥
+     * @param secret Base32编码的密钥（新格式）或Base64编码的密钥（历史存量）
      * @param code 用户输入的验证码
      * @return 验证码在容差范围内返回true，否则返回false
      */
@@ -224,6 +300,50 @@ public class TotpService {
                 if (MessageDigest.isEqual(
                         expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                         code.getBytes(java.nio.charset.StandardCharsets.UTF_8))) return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 已消费 TOTP 时间窗口缓存：key = 账号标识，value = 最近消费的 timeStep。
+     * <p>安全修复（M1）：±1 容差窗口内同一验证码原本可在约 90 秒内重复使用，
+     * 此处拒绝同窗口及更早窗口的验证码。TTL 覆盖 4 个时间窗口，旧窗口自然失效。
+     * 单实例内存实现（与当前单实例部署形态一致）。</p>
+     */
+    private final com.github.benmanes.caffeine.cache.Cache<String, Long> consumedTotpSteps =
+            com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                    .maximumSize(10_000)
+                    .expireAfterWrite(120, java.util.concurrent.TimeUnit.SECONDS)
+                    .build();
+
+    /**
+     * 验证 TOTP 验证码并消费其时间窗口（一次性）。
+     * <p>在 {@link #verifyCode} 的 ±1 窗口容差基础上：账号最近消费窗口及更早窗口的
+     * 验证码一律拒绝，防止同一验证码在容差窗口内被重复使用。</p>
+     *
+     * @param accountKey 账号标识（如 "admin:username"），登录/启用/禁用端点共用同一计数空间
+     * @param secret Base32编码的密钥（新格式）或Base64编码的密钥（历史存量）
+     * @param code 用户输入的验证码
+     * @return 验证码匹配且窗口未被消费时返回 true
+     */
+    public boolean verifyCodeOnce(String accountKey, String secret, String code) {
+        if (secret == null || code == null || code.isBlank()) return false;
+        try {
+            long currentStep = System.currentTimeMillis() / 30000;
+            Long lastConsumed = consumedTotpSteps.getIfPresent(accountKey);
+            for (long step = currentStep - 1; step <= currentStep + 1; step++) {
+                if (lastConsumed != null && step <= lastConsumed) continue;
+                String expected = generateCodeForTimeStep(secret, step);
+                // 使用常量时间比较，防止时序攻击
+                if (MessageDigest.isEqual(
+                        expected.getBytes(StandardCharsets.UTF_8),
+                        code.getBytes(StandardCharsets.UTF_8))) {
+                    consumedTotpSteps.put(accountKey, step);
+                    return true;
+                }
             }
             return false;
         } catch (Exception e) {

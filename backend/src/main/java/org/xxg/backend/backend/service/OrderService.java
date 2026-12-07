@@ -127,6 +127,18 @@ public class OrderService {
      */
     @Transactional
     public void completeOrder(String orderNo, String cardKeys) {
+        completeOrder(orderNo, cardKeys, false);
+    }
+
+    /**
+     * 完成订单（M10：支持管理员对"已取消但实际已付款"的订单显式补发）。
+     * <p>超时取消与支付存在竞态：用户临近超时拿到支付链接、超时后付款成功，
+     * 回调对 cancelled 订单返回 fail 并告警。allowCancelled=true 仅限管理员补发通道
+     * （/orders/admin/updateStatus 携带 redeliver=true），须先人工核实网关收款；
+     * 支付回调路径仍传 false，保持对 cancelled 的拒绝与对账告警。</p>
+     */
+    @Transactional
+    public void completeOrder(String orderNo, String cardKeys, boolean allowCancelled) {
         // 使用悲观锁读取订单：本方法同时被支付回调（/payment/notify）和管理员手动完成
         // （/orders/admin/updateStatus）调用。若不加锁，两条路径并发执行时可能同时通过
         // 下方的 pending 状态检查，各自调用 generateCardsForOrder 生成一遍卡密，
@@ -137,8 +149,13 @@ public class OrderService {
         if ("completed".equals(order.getStatus())) {
             return; // 已完成，直接返回
         }
-        if (!"pending".equals(order.getStatus())) {
-            throw new BusinessException("订单状态不允许完成: " + order.getStatus());
+        boolean redelivery = allowCancelled && "cancelled".equals(order.getStatus());
+        if (!"pending".equals(order.getStatus()) && !redelivery) {
+            throw new BusinessException("订单状态不允许完成: " + order.getStatus()
+                    + ("cancelled".equals(order.getStatus()) ? "（已取消订单补发须携带 redeliver=true 并先核实网关收款）" : ""));
+        }
+        if (redelivery) {
+            log.warn("[补发] 管理员对已取消订单 {} 执行补发发货，请确认已人工核实网关收款", orderNo);
         }
         order.setStatus("completed");
         order.setPayTime(LocalDateTime.now());

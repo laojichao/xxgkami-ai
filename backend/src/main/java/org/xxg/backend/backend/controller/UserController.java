@@ -16,6 +16,7 @@ import org.xxg.backend.backend.dto.UpdateUserRequest;
 import org.xxg.backend.backend.entity.SocialUser;
 import org.xxg.backend.backend.entity.User;
 import org.xxg.backend.backend.mapper.SocialUserRepository;
+import org.xxg.backend.backend.service.AuthService;
 import org.xxg.backend.backend.service.UserService;
 
 import java.util.HashMap;
@@ -35,9 +36,11 @@ import java.util.Map;
 public class UserController {
     private final UserService userService;
     private final SocialUserRepository socialUserRepository;
-    public UserController(UserService userService, SocialUserRepository socialUserRepository) {
+    private final AuthService authService;
+    public UserController(UserService userService, SocialUserRepository socialUserRepository, AuthService authService) {
         this.userService = userService;
         this.socialUserRepository = socialUserRepository;
+        this.authService = authService;
     }
 
     // --- User profile endpoints ---
@@ -214,6 +217,9 @@ public class UserController {
         if (!ALLOWED_SOCIAL_TYPES.contains(socialType.toLowerCase())) {
             return ResponseEntity.badRequest().body(ApiResponse.error("不支持的社交平台类型"));
         }
+        // M5：社交绑定证明校验（携带即验签；oauth.bind-proof-required=true 时强制），
+        // 防止攻击者凭裸 socialUid 抢先绑定受害者社交账号
+        authService.verifyBindProof(user.getUsername(), socialType, socialUid, body.get("bindProof"));
         // 检查是否已绑定
         if (socialUserRepository.findByUserId(user.getId()).isPresent()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("已绑定其他社交账号，请先解绑"));

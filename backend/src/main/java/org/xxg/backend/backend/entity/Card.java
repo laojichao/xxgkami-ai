@@ -3,6 +3,7 @@ package org.xxg.backend.backend.entity;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 import java.util.Objects;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.time.LocalDateTime;
@@ -13,6 +14,7 @@ import java.time.LocalDateTime;
 @Getter
 @Setter
 @Entity
+@DynamicUpdate
 @Table(name = "cards", indexes = {
     @Index(name = "idx_card_creator", columnList = "creator_type, creator_id"),
     @Index(name = "idx_card_machine_code", columnList = "machine_code")
@@ -86,12 +88,9 @@ public class Card {
 
     /**
      * 同机器码重复使用时是否叠加时长（续期）。
-     * <p><b>当前状态：字段已持久化并可在管理后台设置，但验证流程尚未实现叠加逻辑。</b>
-     * {@code CardService.verifyCard} 目前对所有时长卡一律采用「以激活时刻起算到期」的单张语义，
-     * 不会把新卡时长累加到已有到期时间。因此该开关目前不产生任何实际效果。
-     * 若需启用续期，必须在 verifyTimeCard 中实现：
-     * 同机器码且该卡为叠加模式时，将新卡时长累加到当前生效授权的 expireTime，
-     * 并将参与叠加的卡密标记为已使用/已合并。</p>
+     * <p>M8 已实现：开启本开关的未使用时长卡，在已存在生效时长卡的机器码上验证时，
+     * 将新卡时长累加到目标卡的 expireTime，新卡标记为已使用且 mergedIntoCardId 指向目标卡；
+     * 同机无生效目标卡时退化为正常激活（以激活时刻起算到期）。</p>
      */
     @Column(name = "stack_time_if_same_machine")
     private Boolean stackTimeIfSameMachine = false;
@@ -101,6 +100,10 @@ public class Card {
 
     @Column(name = "allow_self_unbind")
     private Boolean allowSelfUnbind = false; // 是否允许用户自行解绑设备
+
+    /** 已使用的自助解绑次数（M11：限制自助解绑防止无限换机架空设备绑定；管理员解绑会重置该计数） */
+    @Column(name = "unbind_count")
+    private Integer unbindCount = 0;
 
     /** 验证方式枚举 */
     public enum VerifyMethod { web, post, get }

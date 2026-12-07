@@ -54,8 +54,12 @@ public class MaintenanceController {
     @GetMapping("/status")
     public ResponseEntity<ApiResponse<Map<String, Object>>> status() {
         Map<String, Object> result = new java.util.HashMap<>();
+        // L2 修复：公开端点仅返回开关与公告字段，不再暴露完整配置实体
+        // （内部邮件主题/HTML 模板可被用于高仿真钓鱼）
+        MaintenanceSettings settings = maintenanceService.getSettings();
         result.put("enabled", maintenanceService.isMaintenanceMode());
-        result.put("settings", maintenanceService.getSettings());
+        result.put("content", settings.getContent());
+        result.put("maintenanceTime", settings.getMaintenanceTime());
         return ResponseEntity.ok(ApiResponse.ok(result));
     }
 

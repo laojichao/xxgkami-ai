@@ -132,7 +132,8 @@ public class OrderController {
     @PostMapping("/admin/updateStatus")
     public ResponseEntity<ApiResponse<Void>> updateOrderStatus(@Valid @RequestBody UpdateOrderStatusRequest request) {
         if ("completed".equals(request.getStatus())) {
-            orderService.completeOrder(request.getOrderNo(), null);
+            // M10：cancelled 订单须显式 redeliver=true 才允许补发（先人工核实网关收款）
+            orderService.completeOrder(request.getOrderNo(), null, Boolean.TRUE.equals(request.getRedeliver()));
         } else {
             orderService.failOrder(request.getOrderNo());
         }

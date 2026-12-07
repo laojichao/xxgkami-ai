@@ -87,7 +87,7 @@ public class CardController {
     @PostMapping("/verify")
     public ResponseEntity<Map<String, Object>> verifyCard(@Valid @RequestBody VerifyCardRequest request, HttpServletRequest httpRequest) {
         return ResponseEntity.ok(cardService.verifyCard(request.getCardKey(), request.getMachineCode(),
-                request.getApiKeyId(), getClientIp(httpRequest)));
+                request.getApiKeyId(), getClientIp(httpRequest), request.getApiKey()));
     }
 
     @PostMapping("/admin/create")

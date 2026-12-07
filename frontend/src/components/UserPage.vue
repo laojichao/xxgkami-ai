@@ -213,7 +213,7 @@
                 <el-descriptions-item label="类型">{{ queryResult.cardType === 'time' ? '时间卡' : '次数卡' }}</el-descriptions-item>
                 <el-descriptions-item label="创建时间">{{ formatBackendDate(queryResult.createTime) }}</el-descriptions-item>
                 <el-descriptions-item label="使用时间">{{ queryResult.useTime ? formatBackendDate(queryResult.useTime) : '未使用' }}</el-descriptions-item>
-                <el-descriptions-item label="过期时间">{{ queryResult.expireTime ? formatBackendDate(queryResult.expireTime) : '永久有效' }}</el-descriptions-item>
+                <el-descriptions-item label="过期时间">{{ queryResult.expireTime ? formatBackendDate(queryResult.expireTime) : (queryResult.cardType === 'time' ? '未激活' : '永久有效') }}</el-descriptions-item>
                 <el-descriptions-item v-if="queryResult.cardType === 'time'" label="时长">{{ queryResult.duration }} 天</el-descriptions-item>
                 <el-descriptions-item v-if="queryResult.cardType === 'count'" label="总次数">{{ queryResult.totalCount }}</el-descriptions-item>
                 <el-descriptions-item v-if="queryResult.cardType === 'count'" label="剩余次数">{{ queryResult.remainingCount }}</el-descriptions-item>
@@ -284,7 +284,8 @@
                 <template #default="scope">{{ formatBackendDate(scope.row.useTime) }}</template>
               </el-table-column>
               <el-table-column label="过期时间" width="180">
-                <template #default="scope">{{ formatBackendDate(scope.row.expireTime) }}</template>
+                <!-- 时长卡"激活起算"：未激活卡 expireTime 为 null，显示"未激活"而非空白 -->
+                <template #default="scope">{{ scope.row.expireTime ? formatBackendDate(scope.row.expireTime) : (scope.row.cardType === 'time' ? '未激活' : '-') }}</template>
               </el-table-column>
               <el-table-column label="操作" width="120">
                 <template #default="scope">
@@ -715,7 +716,7 @@
         <el-descriptions-item label="类型">{{ selectedCard.cardType === 'time' ? '时间卡' : '次数卡' }}</el-descriptions-item>
         <el-descriptions-item label="创建时间">{{ formatBackendDate(selectedCard.createTime) }}</el-descriptions-item>
         <el-descriptions-item label="使用时间">{{ selectedCard.useTime ? formatBackendDate(selectedCard.useTime) : '未使用' }}</el-descriptions-item>
-        <el-descriptions-item label="过期时间">{{ selectedCard.expireTime ? formatBackendDate(selectedCard.expireTime) : '无' }}</el-descriptions-item>
+        <el-descriptions-item label="过期时间">{{ selectedCard.expireTime ? formatBackendDate(selectedCard.expireTime) : (selectedCard.cardType === 'time' ? '未激活' : '无') }}</el-descriptions-item>
         <el-descriptions-item v-if="selectedCard.cardType === 'time'" label="时长">{{ selectedCard.duration }} 天</el-descriptions-item>
         <el-descriptions-item v-if="selectedCard.cardType === 'count'" label="总次数">{{ selectedCard.totalCount }}</el-descriptions-item>
         <el-descriptions-item v-if="selectedCard.cardType === 'count'" label="剩余次数">{{ selectedCard.remainingCount }}</el-descriptions-item>
@@ -1437,8 +1438,9 @@ const purchaseCard = async (cardType) => {
     )
     ElMessage.info('正在处理支付...')
 
+    // userId 由后端从认证信息强制覆写（OrderController.createOrder），
+    // 客户端传值被忽略，此前的 `|| 1` 兜底更是无意义冗余，已移除
     const createOrderData = {
-      userId: localUserInfo.id || 1,
       username: localUserInfo.username,
       cardType: cardType,
       cardSpec: option.description,

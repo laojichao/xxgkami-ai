@@ -51,10 +51,11 @@ public class WalletController {
     }
 
     /**
-     * 用户余额充值
+     * 余额充值（管理员调账）
      * <p>POST /wallet/recharge</p>
-     * <p>权限：已认证用户</p>
+     * <p>权限：仅管理员（SecurityConfig 限定 hasRole('ADMIN')，防止用户凭空充值绕过支付）。</p>
      * <p>充值金额限制：必须大于0，单次不超过100,000。</p>
+     * <p>L8：可选幂等键 orderNo（≤32 字符）——同一单号重复提交只入账一次，防双击/重试双倍充值。</p>
      * @param auth Spring Security认证对象，用于获取当前用户ID
      * @param body 请求体，包含 amount（充值金额）字段
      * @return 充值后的钱包信息
@@ -83,7 +84,16 @@ public class WalletController {
         if (amount.compareTo(new BigDecimal("100000")) > 0) {
             throw new org.xxg.backend.backend.exception.BusinessException("单次充值金额不能超过100,000");
         }
-        return ResponseEntity.ok(ApiResponse.ok(walletService.recharge(userId, amount, "余额充值", null)));
+        // L8：可选幂等键 orderNo——携带时同一单号只入账一次（服务层钱包行锁内查重）
+        Object orderNoObj = body.get("orderNo");
+        String orderNo = null;
+        if (orderNoObj != null && !orderNoObj.toString().isBlank()) {
+            orderNo = orderNoObj.toString().trim();
+            if (orderNo.length() > 32) {
+                throw new org.xxg.backend.backend.exception.BusinessException("orderNo 长度不能超过32个字符");
+            }
+        }
+        return ResponseEntity.ok(ApiResponse.ok(walletService.recharge(userId, amount, "余额充值", orderNo)));
     }
 
     /**

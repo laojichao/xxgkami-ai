@@ -449,6 +449,10 @@ const loadDashboardStats = async () => {
 const loadKeys = async () => {
   try {
     const result = await cardApi.getAllCards()
+    // 分页拉全量中途失败时返回 partial:true，必须提示，避免列表/导出静默缺页
+    if (result.partial) {
+      ElMessage.warning(result.message || '数据未完整加载，仅展示部分卡密')
+    }
     if (result.success) {
       // 后端 /cards/admin/all 返回 Spring Data Page 对象
       // （{content:[...], totalElements, ...}），需取 content 才是卡密数组；
@@ -515,9 +519,11 @@ const handleTotpEnabledChange = (enabled) => {
 
 // 初始化数据
 onMounted(async () => {
-  // 首登强制改密：标记置位时立即弹窗（不可关闭）
+  // 首登强制改密：标记置位时立即弹窗（不可关闭），并跳过业务数据加载——
+  // 后端已对未改初始密码的管理员拦截除改密/登出/用户信息外的全部端点（403）
   if (mustChangePassword.value) {
     openPwdDialog()
+    return
   }
   // 从 API 加载数据
   try {

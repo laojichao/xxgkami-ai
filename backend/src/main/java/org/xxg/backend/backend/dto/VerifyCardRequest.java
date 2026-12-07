@@ -20,4 +20,8 @@ public class VerifyCardRequest {
     private String machineCode;
     /** API密钥ID */
     private Integer apiKeyId;
+    /** API密钥明文（M3：可选；携带时服务端常量时间比对并校验启用状态。
+     *  api.key-auth-required=true 时 apiKeyId 非空必须携带本字段） */
+    @Size(max = 255, message = "API密钥长度不能超过255个字符")
+    private String apiKey;
 }

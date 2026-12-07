@@ -16,6 +16,11 @@ public class MaintenanceService {
     private final MaintenanceSettingsRepository repository;
     public MaintenanceService(MaintenanceSettingsRepository repository) { this.repository = repository; }
 
+    /** M2：维护开关短缓存（10s），避免强制执行过滤器每请求查库；updateSettings 时立即失效 */
+    private final com.github.benmanes.caffeine.cache.Cache<String, Boolean> maintenanceCache =
+            com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                    .maximumSize(1).expireAfterWrite(10, java.util.concurrent.TimeUnit.SECONDS).build();
+
     /** 获取系统维护设置，不存在则返回默认设置 */
     @Transactional(readOnly = true)
     public MaintenanceSettings getSettings() {
@@ -37,7 +42,9 @@ public class MaintenanceService {
         if (settings.getEmailSubject() != null) {
             settings.setEmailSubject(Jsoup.clean(settings.getEmailSubject(), Safelist.none()).trim());
         }
-        return repository.save(settings);
+        MaintenanceSettings saved = repository.save(settings);
+        maintenanceCache.invalidateAll();
+        return saved;
     }
 
     /**
@@ -61,7 +68,10 @@ public class MaintenanceService {
      */
     @Transactional(readOnly = true)
     public boolean isMaintenanceMode() {
-        Boolean enabled = getSettings().getEnabled();
-        return Boolean.TRUE.equals(enabled);
+        Boolean cached = maintenanceCache.getIfPresent("enabled");
+        if (cached != null) return cached;
+        boolean enabled = Boolean.TRUE.equals(getSettings().getEnabled());
+        maintenanceCache.put("enabled", enabled);
+        return enabled;
     }
 }

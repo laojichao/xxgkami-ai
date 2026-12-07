@@ -14,4 +14,8 @@ public class UpdateAdminRequest {
     @Size(max = 100, message = "邮箱长度不能超过100个字符")
     @Email(message = "邮箱格式不正确")
     private String email;
+
+    /** 当前密码（修改邮箱时必填，用于重认证；安全修复 M4） */
+    @Size(max = 100, message = "密码长度不能超过100个字符")
+    private String password;
 }

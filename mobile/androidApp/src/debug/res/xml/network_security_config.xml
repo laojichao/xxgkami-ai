@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug 构建专用网络安全配置（src/debug 源集）。
+  AGP 构建 debug 变体时用本文件覆盖 main 中的同名资源；release 包不受影响，
+  仍使用 main 版本（仅 HTTPS、无任何明文豁免）。
+
+  相比 main 版本，仅增加开发地址的明文 HTTP 豁免（模拟器宿主机 10.0.2.2、
+  本机回环 localhost / 127.0.0.1），其余域名依旧强制 HTTPS。
+
+  注意：明文豁免必须用顶层 <domain-config>，不能放进 <debug-overrides>——
+  AOSP XmlConfigSource 的 debug-overrides 只允许 <trust-anchors>，嵌套
+  domain-config 会抛 ParserException 导致 debug 包网络栈初始化崩溃
+  （历史缺陷，勿回退为 debug-overrides 写法）。
+-->
+<network-security-config>
+    <!-- 默认仍禁止明文，仅下方白名单域名豁免 -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <!-- 开发调试地址：放行明文 HTTP（仅存在于 debug 包） -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.0.2.2</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

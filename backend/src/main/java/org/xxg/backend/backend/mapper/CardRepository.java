@@ -23,6 +23,11 @@ public interface CardRepository extends JpaRepository<Card, Integer> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT c FROM Card c WHERE c.cardKey = :cardKey")
     Optional<Card> findByCardKeyForUpdate(@Param("cardKey") String cardKey);
+    /** 根据 ID 查询卡密（悲观写锁）：管理端停用/启用/编辑/解绑/删除及续期叠加等读-改-写路径
+     * 必须与验证路径（findByCardKeyForUpdate）同锁，否则并发更新会回滚验证刚写入的绑定/使用记录（M6） */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT c FROM Card c WHERE c.id = :id")
+    Optional<Card> findByIdForUpdate(@Param("id") Integer id);
     /** 根据加密键查询卡密 */
     Optional<Card> findByEncryptedKey(String encryptedKey);
     /** 根据创建者类型和创建者ID查询卡密列表 */

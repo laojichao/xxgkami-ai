@@ -345,6 +345,7 @@ import { ref, reactive, onMounted, computed } from 'vue'
 import { settingsApi, maintenanceApi, authApi } from '../services/api.js'
 import { copyToClipboard as copyToClipboardUtil } from '../utils/clipboard.js'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import QRCode from 'qrcode'
 import logger from '../utils/logger'
 
 const props = defineProps({
@@ -401,10 +402,32 @@ const fetchTotpSetup = async () => {
              // showTotpDialog.value = false; // Don't close, let user see error
              return;
         }
-        const res = await authApi.setupTotp(props.userInfo.id);
+        // 安全修复（M4）：初始化 TOTP 须当前密码重认证，防止失窃会话把 TOTP 绑到攻击者设备
+        let password = '';
+        try {
+            const { value } = await ElMessageBox.prompt('请输入当前管理员密码以验证身份：', '安全验证', {
+                confirmButtonText: '确认',
+                cancelButtonText: '取消',
+                inputType: 'password',
+                inputPlaceholder: '当前登录密码',
+                inputValidator: (v) => (v && v.length > 0) || '请输入密码'
+            });
+            password = value;
+        } catch {
+            showTotpDialog.value = false;
+            return;
+        }
+        const res = await authApi.setupTotp(props.userInfo.id, password);
         if (res.success) {
             totpSecret.value = res.data.secret;
-            totpQrCode.value = res.data.qrCode;
+            // H5 配套修复：后端返回 otpauth:// URI，img 无法直接渲染（此前二维码区域始终空白）；
+            // 用 qrcode 库转为 data URL，标准验证器扫码即可配对（secret 已为 Base32 标准格式）
+            totpQrCode.value = await QRCode.toDataURL(res.data.qrCode, {
+                errorCorrectionLevel: 'M',
+                margin: 2,
+                width: 240,
+                color: { dark: '#000000', light: '#ffffff' }
+            });
             totpStep.value = 'setup';
         } else {
             showToast(res.message || '获取配置失败', 'error');

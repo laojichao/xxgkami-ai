@@ -334,8 +334,8 @@ public class UserService {
         jwtRequestFilter.invalidateAccountCache(user.getUsername(), "user");
 
         // Clean up related records
-        walletRepository.deleteByUserId(userId);
-        walletTransactionRepository.deleteByUserId(userId);
+        // L9 修复：钱包与资金流水保留审计（与订单/卡密策略一致）。
+        // 此前删除用户抹掉充值/消费记录，资金纠纷无据可查
         socialUserRepository.deleteByUserId(userId);
         userApiKeyRepository.deleteByUserId(userId);
         bindTokenRepository.deleteByUserId(userId);
